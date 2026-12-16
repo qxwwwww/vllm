@@ -1557,8 +1557,24 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self.input_queue.put_nowait((EngineCoreRequestType.ABORT, [request_id]))
 
     def shutdown(self) -> None:
+        waiters = getattr(self, "_lwd_negotiation_waiters", {})
+        for waiter in tuple(waiters.values()):
+            waiter.timer.cancel()
+        waiters.clear()
+        recovery = getattr(self, "_lwd_up_recovery", None)
+        if recovery is not None:
+            recovery.close()
+        self._lwd_usage_alert_stop.set()
         self._lwd_heartbeat_stop.set()
         super().shutdown()
+
+    def _lwd_usage_alert_loop(self) -> None:
+        """TTL/capacity alerts are independent of engine progress and ACKs."""
+        while not self._lwd_usage_alert_stop.wait(_LWD_USAGE_ALERT_POLL_S):
+            try:
+                self._lwd_usage_records.alert_due()
+            except Exception:
+                lwd_logger.exception("[LWD][billing] usage alert scan failed")
 
     def _lwd_build_request(
         self, req_notify: LwdRequestNotify, extra: LwdExtra
@@ -1681,60 +1697,57 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             if consumed and not self._lwd_coord_pending.empty():
                 self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
+    def _lwd_check_up_progress(self) -> None:
+        now = time.monotonic()
+        if now - self._lwd_last_up_progress_sweep < 1.0:
+            return
+        self._lwd_last_up_progress_sweep = now
+        for request_id, last in tuple(self._lwd_up_progress.items()):
+            if now - last <= self._lwd_request_idle_timeout_s:
+                continue
+            nonce = self._lwd_ledger.request_nonces.get(request_id)
+            source = self._lwd_ledger.request_routes.get(request_id)
+            lwd_logger.error(
+                "[LWD][cloud] UP request progress timeout req=%s idle=%.1fs; "
+                "aborting only this request",
+                request_id,
+                now - last,
+            )
+            self._lwd_up_progress.pop(request_id, None)
+            self._lwd_prompt_offsets.pop(request_id, None)
+            self._lwd_abort_request_safely(source, request_id, nonce or 0)
+
     def has_work(self) -> bool:
         # Native WAKEUP reevaluates this predicate even when the scheduler is
         # idle, giving pending HTTP probe commands a non-blocking poll point.
         self._lwd_poll_coordination()
+        self._lwd_check_up_progress()
         return super().has_work()
 
     def step_with_batch_queue(self):
         """Drain the early-recv watermark at the head of the step (done
         MQ -> gate readiness predicate); the rest is native."""
         self._lwd_poll_coordination()
+        self._lwd_check_up_progress()
         self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step_with_batch_queue()
-        self._lwd_publish_finished_usage(engine_core_outputs)
+        self._lwd_publish_finished_usage()
         self._lwd_retire_finished_outputs(engine_core_outputs)
         return engine_core_outputs, model_executed
 
-    def _lwd_heartbeat_thread(self) -> None:
-        """Idle-safe liveness beats: an engine with no traffic never steps,
-        so the step loop cannot carry the heartbeat — a silent-but-alive
-        idle cloud would then read as dead on the edge's first step and
-        get its healthy links torn down. This thread only touches the
-        input queue (the control sender is bound to the engine thread):
-        one tick per hello interval wakes the loop and the engine thread
-        sends the beat."""
-        while not self._lwd_heartbeat_stop.wait(self._lwd_hello_interval_s):
-            self.input_queue.put_nowait(
-                (EngineCoreRequestType.WAKEUP, _LWD_HEARTBEAT_TICK)
-            )
-
-    def _lwd_send_heartbeat_if_due(self) -> None:
-        """Engine thread: one liveness beat per hello interval to every
-        registered edge. Dropped (not retried) on a full outbound queue:
-        the next beat covers the loss, and retrying would block the engine
-        step behind a stalled edge."""
+    def _lwd_control_io_tick(self) -> None:
+        """Control-plane IO thread: heartbeat never waits for an engine step."""
         now = time.monotonic()
         if now - self._lwd_last_heartbeat_at < self._lwd_hello_interval_s:
             return
         self._lwd_last_heartbeat_at = now
-        live: list[LwdPeer] = []
-        for peer in self._lwd_edges:
-            try:
-                self._lwd_send(peer, LwdCloudHeartbeat(self._lwd_boot_id))
-                live.append(peer)
-            except LwdPeerNotRegisteredError:
-                # A liveness probe must never kill the prober: the edge's
-                # ROUTER is gone (plane already unregistered it and drops
-                # its payloads). Stop probing it; re-registration re-adds
-                # it to _lwd_edges and the beats resume.
-                lwd_logger.error(
-                    "[LWD][cloud] edge %s unreachable; heartbeat paused until "
-                    "it re-registers",
-                    peer,
-                )
-        self._lwd_edges = set(live)
+        plane = self._lwd_control_plane
+        if plane is None:
+            return
+        payload = lwd_encode_message(LwdCloudHeartbeat(self._lwd_boot_id))
+        for peer in tuple(self._lwd_edges):
+            if not plane.send_async(peer, payload, liveness=True):
+                lwd_logger.error("[LWD][cloud] heartbeat queue full for %s", peer)
         lwd_logger.debug(
             "[LWD][cloud] heartbeat sent boot_id=%s edges=%d",
             self._lwd_boot_id,
@@ -1990,6 +2003,100 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             advanced,
             time.monotonic(),
         )
+
+    def _lwd_handle_op_error(
+        self,
+        connection: LwdConnectionId,
+        channel: LwdChannelType,
+        seqno: int,
+        owner_epoch: int,
+        error: str,
+    ) -> None:
+        if owner_epoch != self._lwd_connection_epochs.get(connection, 0):
+            lwd_logger.error(
+                "[LWD][cloud] ignore old-epoch op error conn=%s channel=%s "
+                "seqno=%d epoch=%d",
+                connection,
+                channel.value,
+                seqno,
+                owner_epoch,
+            )
+            return
+        if channel is LwdChannelType.UP:
+            request_ids = tuple(
+                self._lwd_ledger.pending_seqnos.get(connection, {}).get(seqno, ())
+            )
+            for request_id in request_ids:
+                if self._lwd_ledger.request_epochs.get(request_id, 0) != owner_epoch:
+                    continue
+                self._lwd_abort_request_safely(
+                    self._lwd_ledger.request_routes.get(request_id),
+                    request_id,
+                    self._lwd_ledger.request_nonces.get(request_id, 0),
+                )
+            self._lwd_ledger.complete_seqno(connection, seqno)
+        else:
+            self._lwd_discarded_seqnos.setdefault(connection, set()).add(seqno)
+            notify = self._lwd_down_metadata.get(connection, {}).get(seqno)
+            if notify is None:
+                pending = next(
+                    (
+                        item
+                        for item in self.scheduler.pending_c2e
+                        if item.down_seqno == seqno
+                    ),
+                    None,
+                )
+                if pending is not None:
+                    notify = msgspec.structs.replace(
+                        pending,
+                        req_ids=[unwrap_req_id(rid) for rid in pending.req_ids],
+                    )
+            peer = next(
+                (
+                    item
+                    for item in self._lwd_edges
+                    if self._lwd_connection_of(item) == connection
+                ),
+                None,
+            )
+            if notify is None or peer is None:
+                key = (connection, seqno, owner_epoch)
+                self._lwd_deferred_down_errors[key] = error
+                while len(self._lwd_deferred_down_errors) > 256:
+                    self._lwd_deferred_down_errors.pop(
+                        next(iter(self._lwd_deferred_down_errors))
+                    )
+                return
+            self._lwd_down_metadata.get(connection, {}).pop(seqno, None)
+            self._lwd_down_metadata_times.get(connection, {}).pop(seqno, None)
+            self._lwd_abort_down_notify(peer, notify, owner_epoch)
+            self.scheduler.pending_c2e = [
+                item
+                for item in self.scheduler.pending_c2e
+                if item.down_seqno != seqno
+            ]
+        lwd_logger.error(
+            "[LWD][cloud] contained op error conn=%s channel=%s seqno=%d "
+            "epoch=%d: %s",
+            connection,
+            channel.value,
+            seqno,
+            owner_epoch,
+            error,
+        )
+
+    def _lwd_abort_down_notify(
+        self, peer: LwdPeer, notify: LwdC2eNotify, owner_epoch: int
+    ) -> None:
+        for index, request_id in enumerate(notify.req_ids):
+            canonical_id = wrap_req_id(peer.instance_id, request_id)
+            if self._lwd_ledger.request_epochs.get(canonical_id, 0) != owner_epoch:
+                continue
+            nonce = (
+                notify.prefix_nonces[index] if index < len(notify.prefix_nonces) else 0
+            )
+            self._lwd_abort_request_safely(peer, canonical_id, nonce)
 
     def _lwd_fail_connection(
         self, connection: LwdConnectionId, seqno: int, error: Any
