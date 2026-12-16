@@ -126,6 +126,24 @@ class LwdHostDataPlane:
     listeners and engines attach through the ctl socket + shm. Both peers
     of a link must match."""
 
+    snapshot_max_batches: LwdCount = 16
+    """Maximum queued plus sender-local NPU snapshots per host channel."""
+
+    snapshot_max_bytes: LwdCount = 1 << 30
+    """Maximum payload plus auxiliary bytes retained by those snapshots."""
+
+    recv_timeout_s: LwdPositiveSeconds = 10.0
+    """Bounded wait for a data frame after its receive was posted."""
+
+    control_gap_timeout_s: LwdPositiveSeconds = 5.0
+    """Bounded wait before querying the whole missing control interval."""
+
+    control_query_timeout_s: LwdPositiveSeconds = 2.0
+    """Bounded wait for seqno metadata before forcing a local discard."""
+
+    request_idle_timeout_s: LwdPositiveSeconds = 15.0
+    """Bounded request wait without valid C2E or UP prompt progress."""
+
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
 """Default ``deployment.api_bind_base_port``: the reserved edge_share
@@ -308,6 +326,8 @@ class LwdCoordination:
     consumer_id: LwdString | None = None
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
+    prefix_negotiation_timeout_s: LwdPositiveSeconds = 90.0
+    """Maximum wait from prefix reservation to the first valid Range."""
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
     # Shared
     connect_timeout: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = (

@@ -22,17 +22,20 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 import msgspec
 import torch
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
+from vllm.distributed.lwd.lwd_data_plane import lwd_get_data_plane
+from vllm.distributed.lwd.lwd_types import LwdChannelType
 from vllm.lwd_logger import lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine import EngineCoreRequestType
-from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc, EngineShutdownState
+from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_ledger import (
     LwdCloudLedger,
 )
@@ -111,6 +114,14 @@ class _LwdHeartbeatTick:
 
 
 _LWD_HEARTBEAT_TICK = _LwdHeartbeatTick()
+
+
+@dataclass(frozen=True)
+class _LwdNegotiationWaiter:
+    prefix_nonce: int
+    connection: LwdConnectionId
+    owner_epoch: int
+    timer: threading.Timer
 
 
 def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None:
@@ -436,17 +447,45 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return False
         return True
 
+    def _lwd_sync_connection_owner_epoch(self, connection: LwdConnectionId) -> bool:
+        """Publish a new owner epoch before any request can be admitted."""
+        epoch = self._lwd_connection_epochs.get(connection, 0)
+        try:
+            self.model_executor.collective_rpc(
+                "lwd_set_connection_owner_epoch", args=(connection, epoch)
+            )
+        except Exception:
+            lwd_logger.exception(
+                "[LWD][cloud] owner epoch sync failed conn=%s epoch=%d",
+                connection,
+                epoch,
+            )
+            return False
+        return True
+
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: remember the edge and send it the scheduling
         limits before anything else."""
         connection = self._lwd_connection_of(peer)
         is_restart = connection in self._lwd_seen_connections
+        if is_restart:
+            old_epoch = self._lwd_connection_epochs.get(connection, 0)
+            self._lwd_retire_connection_requests(connection, old_epoch)
+            self._lwd_connection_epochs[connection] = old_epoch + 1
+            self._lwd_up_recovery.reset(connection)
+            self._lwd_down_metadata.pop(connection, None)
+            self._lwd_down_metadata_times.pop(connection, None)
+            self._lwd_discarded_seqnos.pop(connection, None)
+            for key in tuple(self._lwd_deferred_down_errors):
+                if key[0] == connection:
+                    self._lwd_deferred_down_errors.pop(key, None)
         reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
-        if reset_result is False:
+        epoch_synced = self._lwd_sync_connection_owner_epoch(connection)
+        if reset_result is False or not epoch_synced:
             # Do not hang the next request behind a failed reset: admission
             # will fail it explicitly. A later fresh session may retry.
             self._lwd_ledger.failed_connections.add(connection)
-        elif reset_result is True:
+        else:
             self._lwd_ledger.failed_connections.discard(connection)
         self._lwd_seen_connections.add(connection)
         self._lwd_edges.add(peer)
@@ -459,8 +498,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # callback fires only for a fresh registration or a session
         # replacement, never for the same process's retried hellos, so
         # the reset cannot fire on a mere link blip.)
-        self._lwd_ledger.latest_seqnos.pop(connection, None)
-        self._lwd_ledger.pending_seqnos.pop(connection, None)
+        self._lwd_ledger.reset_connection(connection)
         self._lwd_send_until_queued(peer, self._lwd_cloud_params)
         lwd_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
@@ -474,34 +512,23 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         message: LwdCloudToEdgeMessage,
         *,
         extra: LwdExtra | None = None,
-    ) -> None:
-        """Retry a full outbound queue until the message is queued; gives up
-        with an error once shutdown is requested, so a stalled edge cannot
-        block it. An unregistered peer (its ROUTER is gone and the plane
-        already drops its payloads) drops the message instead of failing
-        the engine: the restarted edge's state is fresh and the stale
-        message has no receiver."""
+    ) -> bool:
+        """Queue once without sleeping the shared engine; report queue failure."""
         try:
-            while not self._lwd_send(peer, message, extra=extra):
-                if self.shutdown_state != EngineShutdownState.RUNNING:
-                    lwd_logger.error(
-                        "[LWD][cloud] %s to edge %s dropped: shutting down "
-                        "with the outbound queue full",
-                        type(message).__name__,
-                        peer,
-                    )
-                    return
-                time.sleep(_LWD_SEND_RETRY_SLEEP_S)
+            sent = self._lwd_send(peer, message, extra=extra)
         except LwdPeerNotRegisteredError:
+            sent = False
+        if not sent:
             lwd_logger.error(
-                "[LWD][cloud] %s to edge %s dropped: peer unreachable",
+                "[LWD][cloud] %s to edge %s dropped: outbound queue unavailable",
                 type(message).__name__,
                 peer,
             )
-            return
+            return False
         if isinstance(message, LwdC2eNotify):
             lwd_observability.count(self._lwd_connection_of(peer), "DOWN", "C2E_SENT")
         _lwd_log_sent_to_edge(peer, message)
+        return True
 
     def _lwd_send_prefix_ready(
         self, request_id: str, hit_tokens: int, nonce: int, error: str = ""
@@ -646,6 +673,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 request_id, 0, nonce, error="cloud admission failed"
             )
             raise
+        self._lwd_start_negotiation_waiter(request_id, nonce)
         self._lwd_publish_usage_start(request)
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
         lwd_refill_edge_shortfall(self.scheduler, request, hit_tokens)
@@ -687,12 +715,25 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self, peer: LwdPeer, msg: LwdMessage, extra: LwdExtra
     ) -> bool:
         """IO thread: preserve order and hand business messages to the engine."""
+        if isinstance(msg, LwdPing):
+            plane = self._lwd_control_plane
+            if plane is not None:
+                plane.send_async(
+                    peer,
+                    lwd_encode_message(LwdPong(probe_id=msg.probe_id)),
+                    liveness=True,
+                )
+            return True
+        if isinstance(msg, LwdPong):
+            return True
         if not isinstance(
             msg,
             (
                 LwdRangeNotify,
                 LwdRequestNotify,
                 LwdAbortNotify,
+                LwdSeqnoDiscardRequest,
+                LwdSeqnoDiscardResponse,
             ),
         ):
             return False
@@ -702,14 +743,31 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
     ) -> None:
-        if request_type == EngineCoreRequestType.WAKEUP and isinstance(
-            request, _LwdHeartbeatTick
+        if (
+            request_type == EngineCoreRequestType.WAKEUP
+            and isinstance(request, tuple)
+            and len(request) == 6
+            and request[1] == "discard_seqnos"
         ):
-            # Engine thread (the sender's owner): one liveness beat per
-            # interval. The tick comes from the heartbeat thread, which only
-            # touches the input queue — the control sender is bound to this
-            # thread and an idle engine must still step for the beat.
-            self._lwd_send_heartbeat_if_due()
+            self._lwd_discard_seqnos(
+                request[0], request[2], request[3], request[4], request[5]
+            )
+            return
+        if (
+            request_type == EngineCoreRequestType.WAKEUP
+            and isinstance(request, tuple)
+            and len(request) == 4
+            and request[1] == "prefix_negotiation_timeout"
+        ):
+            self._lwd_handle_negotiation_timeout(request[0], request[2], request[3])
+            return
+        if (
+            request_type == EngineCoreRequestType.WAKEUP
+            and isinstance(request, tuple)
+            and len(request) == 3
+            and request[1] == "retire_connection"
+        ):
+            self._lwd_retire_connection(request[0], request[2])
             return
         if (
             request_type == EngineCoreRequestType.WAKEUP
@@ -720,13 +778,293 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             peer, msg, extra = request
             try:
                 self._lwd_handle_edge_message(peer, msg, extra)
-            except Exception as exc:
+            except Exception:
                 lwd_logger.exception(
-                    "[LWD][cloud] ingest of %s failed", type(msg).__name__
+                    "[LWD][cloud] containing ingest of %s at request scope",
+                    type(msg).__name__,
                 )
-                self._lwd_fail(f"ingest of {type(msg).__name__}: {exc!r}")
+                self._lwd_contain_edge_message(peer, msg)
             return
         super()._handle_client_request(request_type, request)
+
+    def _lwd_contain_edge_message(
+        self, peer: LwdPeer, msg: Any, *, canonical: bool = False
+    ) -> None:
+        """Fail only requests named by a message that could not be processed."""
+        if isinstance(msg, LwdRangeNotify):
+            requests = [
+                (
+                    item.request_id
+                    if canonical
+                    else wrap_req_id(peer.instance_id, item.request_id),
+                    item.prefix_nonce,
+                )
+                for item in msg.items
+            ]
+            try:
+                lwd_get_data_plane().skip_seqno(
+                    LwdChannelType.UP,
+                    msg.seqno,
+                    self._lwd_connection_of(peer),
+                    op="recv",
+                )
+            except Exception:
+                lwd_logger.exception(
+                    "[LWD][cloud] failed to skip invalid Range seqno=%d", msg.seqno
+                )
+        elif isinstance(msg, (LwdRequestNotify, LwdAbortNotify)):
+            requests = [
+                (wrap_req_id(peer.instance_id, msg.request_id), msg.prefix_nonce)
+            ]
+        else:
+            # A bad recovery response is dropped. Its outstanding interval
+            # still has a query deadline and will be forced locally.
+            return
+        for request_id, nonce in requests:
+            self._lwd_abort_request_safely(peer, request_id, nonce)
+
+    def _lwd_abort_request_safely(
+        self, peer: LwdPeer | None, request_id: str, nonce: int
+    ) -> None:
+        """Contain one canonical request without escaping into the engine loop."""
+        try:
+            self._lwd_handle_abort_notify(
+                LwdAbortNotify(request_id, prefix_nonce=nonce)
+            )
+        except Exception:
+            # Keep a retry point for local resource cleanup; never escalate a
+            # single failed cleanup into an EngineCore failure.
+            self._lwd_up_progress[request_id] = time.monotonic()
+            lwd_logger.exception(
+                "[LWD][cloud] local abort cleanup failed req=%s nonce=%d",
+                request_id,
+                nonce,
+            )
+        if peer is None:
+            return
+        try:
+            self._lwd_send_error_c2e(peer, unwrap_req_id(request_id), nonce)
+        except Exception:
+            lwd_logger.exception(
+                "[LWD][cloud] ERROR C2E failed req=%s nonce=%d; "
+                "edge request watchdog remains authoritative",
+                request_id,
+                nonce,
+            )
+
+    def _lwd_abort_c2e_safely(
+        self, peer: LwdPeer | None, notify: LwdC2eNotify
+    ) -> None:
+        for index, request_id in enumerate(notify.req_ids):
+            nonce = (
+                notify.prefix_nonces[index] if index < len(notify.prefix_nonces) else 0
+            )
+            self._lwd_abort_request_safely(peer, request_id, nonce)
+
+    def _lwd_send_seqno_query(
+        self, connection: LwdConnectionId, epoch: int, start: int, end: int
+    ) -> None:
+        peer = next(
+            (p for p in self._lwd_edges if self._lwd_connection_of(p) == connection),
+            None,
+        )
+        plane = self._lwd_control_plane
+        if peer is None or plane is None:
+            raise RuntimeError(f"Range query peer missing for {connection}")
+        query = LwdSeqnoDiscardRequest(
+            channel=LwdChannelType.UP.value,
+            start_seqno=start,
+            end_seqno=end,
+            epoch=epoch,
+        )
+        if not plane.send_async(peer, lwd_encode_message(query)):
+            raise RuntimeError(f"Range query queue full for {connection}")
+
+    def _lwd_schedule_seqno_discard(
+        self,
+        connection: LwdConnectionId,
+        epoch: int,
+        start: int,
+        end: int,
+        reason: str,
+    ) -> None:
+        self.input_queue.put_nowait(
+            (
+                EngineCoreRequestType.WAKEUP,
+                (connection, "discard_seqnos", epoch, start, end, reason),
+            )
+        )
+
+    def _lwd_reset_connection(self, connection: LwdConnectionId, reason: str) -> None:
+        lwd_logger.error("[LWD][cloud] reset %s: %s", connection, reason)
+        lwd_get_data_plane().abort_connection(connection, ConnectionError(reason))
+        epoch = self._lwd_connection_epochs.get(connection, 0)
+        self._lwd_connection_epochs[connection] = epoch + 1
+        self.input_queue.put_nowait(
+            (EngineCoreRequestType.WAKEUP, (connection, "retire_connection", epoch))
+        )
+
+    def _lwd_handle_seqno_query(
+        self, peer: LwdPeer, query: LwdSeqnoDiscardRequest
+    ) -> None:
+        connection = self._lwd_connection_of(peer)
+        if (
+            query.epoch != self._lwd_connection_epochs.get(connection, 0)
+            or query.channel != LwdChannelType.DOWN.value
+            or query.start_seqno < 0
+            or query.end_seqno <= query.start_seqno
+            or query.end_seqno - query.start_seqno > LWD_MAX_CONTROL_GAP
+        ):
+            return
+        discarded = self._lwd_discarded_seqnos.setdefault(connection, set())
+        items: list[LwdSeqnoDiscardItem] = []
+        for seqno in range(query.start_seqno, query.end_seqno):
+            state = "discarded" if seqno in discarded else "metadata"
+            notify = self._lwd_down_metadata.get(connection, {}).get(seqno)
+            if state == "metadata" and notify is None:
+                state = "not_found"
+            items.append(
+                LwdSeqnoDiscardItem(
+                    seqno=seqno,
+                    state=state,
+                    req_ids=list(notify.req_ids) if notify is not None else [],
+                    prefix_nonces=(
+                        list(notify.prefix_nonces) if notify is not None else []
+                    ),
+                    hidden_num_elements=(
+                        notify.hidden_num_elements if notify is not None else 0
+                    ),
+                )
+            )
+            discarded.add(seqno)
+        response = LwdSeqnoDiscardResponse(
+            channel=query.channel,
+            start_seqno=query.start_seqno,
+            end_seqno=query.end_seqno,
+            epoch=query.epoch,
+            items=items,
+        )
+        plane = self._lwd_control_plane
+        if plane is not None and not plane.send_async(
+            peer, lwd_encode_message(response)
+        ):
+            lwd_logger.error(
+                "[LWD][cloud] C2E metadata response queue full conn=%s "
+                "range=[%d,%d)",
+                connection,
+                query.start_seqno,
+                query.end_seqno,
+            )
+
+    def _lwd_handle_seqno_response(
+        self, peer: LwdPeer, response: LwdSeqnoDiscardResponse
+    ) -> None:
+        connection = self._lwd_connection_of(peer)
+        if response.channel != LwdChannelType.UP.value or not (
+            self._lwd_up_recovery.valid_response(
+                connection,
+                response.epoch,
+                response.start_seqno,
+                response.end_seqno,
+            )
+        ):
+            return
+        self._lwd_discard_seqnos(
+            connection,
+            response.epoch,
+            response.start_seqno,
+            response.end_seqno,
+            "metadata response",
+            response.items,
+            peer,
+        )
+
+    def _lwd_discard_seqnos(
+        self,
+        connection: LwdConnectionId,
+        epoch: int,
+        start: int,
+        end: int,
+        reason: str,
+        items: list[LwdSeqnoDiscardItem] | None = None,
+        peer: LwdPeer | None = None,
+    ) -> None:
+        result = self._lwd_up_recovery.discard_range(connection, start, end, epoch)
+        if not result.discarded and not result.ready:
+            return
+        if peer is None:
+            peer = next(
+                (
+                    p
+                    for p in self._lwd_edges
+                    if self._lwd_connection_of(p) == connection
+                ),
+                None,
+            )
+        metadata = {item.seqno: item for item in items or ()}
+        for seqno in result.discarded:
+            lwd_get_data_plane().skip_seqno(
+                LwdChannelType.UP, seqno, connection, op="recv"
+            )
+        # Register later ranges before exact aborts. Their seqno references keep
+        # the retirement tombstones alive until the corresponding hints drain.
+        for notify in result.ready:
+            try:
+                self._lwd_handle_range_notify(connection, notify)
+            except Exception:
+                lwd_logger.exception(
+                    "[LWD][cloud] containing recovered Range seqno=%d at "
+                    "message scope",
+                    notify.seqno,
+                )
+                self._lwd_contain_edge_message(peer, notify, canonical=True)
+        aborted: set[tuple[str, int]] = set()
+        for seqno in result.discarded:
+            item = metadata.get(seqno)
+            if item is None or item.state != "metadata":
+                continue
+            for range_item in item.range_items:
+                key = (range_item.request_id, range_item.prefix_nonce)
+                if key in aborted:
+                    continue
+                aborted.add(key)
+                canonical_id = (
+                    wrap_req_id(peer.instance_id, range_item.request_id)
+                    if peer is not None
+                    else range_item.request_id
+                )
+                self._lwd_handle_abort_notify(
+                    LwdAbortNotify(canonical_id, prefix_nonce=range_item.prefix_nonce)
+                )
+                if peer is not None:
+                    self._lwd_send_error_c2e(
+                        peer, range_item.request_id, range_item.prefix_nonce
+                    )
+        lwd_logger.error(
+            "[LWD][cloud] UP interval discarded conn=%s epoch=%d range=[%d,%d) "
+            "seqnos=%s reason=%s owner_unknown=%d",
+            connection,
+            epoch,
+            start,
+            end,
+            result.discarded,
+            reason,
+            sum(
+                seqno not in metadata or metadata[seqno].state != "metadata"
+                for seqno in result.discarded
+            ),
+        )
+
+    def _lwd_retire_connection(self, connection: LwdConnectionId, epoch: int) -> None:
+        self._lwd_retire_connection_requests(connection, epoch)
+        self._lwd_ledger.reset_connection(connection)
+        self._lwd_down_metadata.pop(connection, None)
+        self._lwd_down_metadata_times.pop(connection, None)
+        self._lwd_discarded_seqnos.pop(connection, None)
+        for key in tuple(self._lwd_deferred_down_errors):
+            if key[0] == connection:
+                self._lwd_deferred_down_errors.pop(key, None)
+        self._lwd_up_recovery.reset(connection)
 
     def _lwd_handle_edge_message(
         self, peer: LwdPeer, msg: LwdEdgeToCloudMessage, extra: LwdExtra
@@ -754,7 +1092,18 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     for item in msg.items
                 ],
             )
-            self._lwd_handle_range_notify(connection_id, msg)
+            for ready in self._lwd_up_recovery.accept(
+                connection_id, msg.seqno, msg
+            ):
+                try:
+                    self._lwd_handle_range_notify(connection_id, ready)
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD][cloud] containing accepted Range seqno=%d at "
+                        "message scope",
+                        ready.seqno,
+                    )
+                    self._lwd_contain_edge_message(peer, ready, canonical=True)
             return
         if not isinstance(msg, (LwdRequestNotify, LwdAbortNotify)):
             return
@@ -763,6 +1112,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if isinstance(msg, LwdRequestNotify):
             self._lwd_ledger.retired_routes.pop(canonical_id, None)
             self._lwd_ledger.request_routes[canonical_id] = peer
+            self._lwd_ledger.request_epochs[canonical_id] = (
+                self._lwd_connection_epochs.get(connection_id, 0)
+            )
             self._lwd_handle_request_notify(msg, extra)
         else:
             self._lwd_handle_abort_notify(msg)
@@ -962,6 +1314,58 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 "RequestNotify prompt lengths were recorded"
             )
         self._lwd_ledger.track_range(connection_id, notify.seqno, request_ids)
+        invalid: list[tuple[LwdRangeItem, LwdPeer | None]] = []
+        now = time.monotonic()
+        for item in items:
+            self._lwd_cancel_negotiation_waiter(item.request_id, item.prefix_nonce)
+            if item.is_refill:
+                continue
+            current_nonce = self._lwd_ledger.request_nonces.get(item.request_id)
+            if current_nonce != item.prefix_nonce:
+                continue
+            request = self.scheduler.requests.get(item.request_id)
+            expected = self._lwd_prompt_offsets.setdefault(
+                item.request_id,
+                self._lwd_ledger.prefix_hits.get(
+                    item.request_id, getattr(request, "lwd_prefix_start", 0)
+                ),
+            )
+            prompt_len = self._lwd_ledger.prompt_lens.get(item.request_id, 0)
+            end = item.offset + item.num_tokens
+            if (
+                item.offset < 0
+                or item.num_tokens <= 0
+                or item.offset > expected
+                or end > prompt_len
+            ):
+                lwd_logger.error(
+                    "[LWD][cloud] prompt discontinuity req=%s nonce=%d "
+                    "range=[%d,%d) expected=%d prompt_len=%d; "
+                    "aborting only this request",
+                    item.request_id,
+                    item.prefix_nonce,
+                    item.offset,
+                    end,
+                    expected,
+                    prompt_len,
+                )
+                invalid.append(
+                    (item, self._lwd_ledger.request_routes.get(item.request_id))
+                )
+                continue
+            self._lwd_prompt_offsets[item.request_id] = max(expected, end)
+            if end >= prompt_len:
+                self._lwd_up_progress.pop(item.request_id, None)
+            else:
+                self._lwd_up_progress[item.request_id] = now
+        for item, source in invalid:
+            self._lwd_handle_abort_notify(
+                LwdAbortNotify(item.request_id, prefix_nonce=item.prefix_nonce)
+            )
+            if source is not None:
+                self._lwd_send_error_c2e(
+                    source, unwrap_req_id(item.request_id), item.prefix_nonce
+                )
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
             make_recv_hint,
             post_irecv_hint,
@@ -980,6 +1384,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             "prompt_offsets": [item.offset for item in items],
             "prompt_lens": prompt_lens,
             "prefix_nonces": [item.prefix_nonce for item in items],
+            "owner_epoch": notify.owner_epoch,
         }
         if any(item.is_refill for item in items):
             hint_fields["refills"] = [item.is_refill for item in items]
@@ -996,6 +1401,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self, notify: LwdRequestNotify, extra: LwdExtra
     ) -> None:
         request_id = notify.request_id
+        self._lwd_prompt_offsets[request_id] = notify.prefix_hit_tokens
+        self._lwd_up_progress.pop(request_id, None)
         self._lwd_ledger.prompt_lens[request_id] = notify.num_prompt_tokens
         # Zero is a real generation nonce, not an absent value. Always replace
         # the previous generation before any ERROR/abort path reads the ledger.
@@ -1254,51 +1661,105 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         """Same for the synchronous step path: drain the watermark at
         the head of the step, the rest is native."""
         self._lwd_poll_coordination()
+        self._lwd_check_up_progress()
         self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step()
-        self._lwd_publish_finished_usage(engine_core_outputs)
+        self._lwd_publish_finished_usage()
         self._lwd_retire_finished_outputs(engine_core_outputs)
         return engine_core_outputs, model_executed
 
-    def _lwd_publish_finished_usage(self, engine_core_outputs: Any) -> None:
-        records = self.scheduler.lwd_finished_records
-        event_queue = getattr(
-            self, "cloud_control_event_queue", self.cloud_control_event_queue
+    def _lwd_answer_usage_command(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Answer only this engine's original request generation."""
+        kind = command["type"]
+        request_id = str(command["request_id"])
+        prefix_nonce = int(command["prefix_nonce"])
+        answer_type = "usage_query_result" if kind == "usage_query" else "usage_ack_result"
+        answer = {
+            "type": answer_type,
+            "request_id": request_id,
+            "prefix_nonce": prefix_nonce,
+            "reply_key": command["reply_key"],
+            "cloud_id": self.lwd_config.instance_id,
+            "engine_index": self._lwd_engine_index,
+        }
+        if kind == "usage_ack":
+            self._lwd_usage_records.ack(request_id, prefix_nonce)
+            answer.update({"ok": True, "acked": True})
+            return answer
+        record = self._lwd_usage_records.query(request_id, prefix_nonce)
+        if record is not None:
+            answer.update(
+                {
+                    "ok": True,
+                    "status": "finished",
+                    "usage": record.usage,
+                    "published": record.published,
+                    "record_state": record.record_state,
+                }
+            )
+            return answer
+        route_known = request_id in self._lwd_ledger.request_routes
+        route_retired = request_id in self._lwd_ledger.retired_req_ids
+        pending = self._lwd_ledger.request_nonces.get(request_id) == prefix_nonce and (
+            request_id in self.scheduler.requests
+            or request_id in self.scheduler.lwd_finished_records
+            or (route_known and not route_retired)
         )
-        from vllm.v1.lwd_control.lwd_comm.lwd_prefix import LwdUsage
+        answer.update({"ok": True, "status": "pending" if pending else "not_found"})
+        return answer
 
+    def _lwd_publish_finished_usage(self) -> None:
+        records = self.scheduler.lwd_finished_records
+        event_queue = self.cloud_control_event_queue
         for request_id, (prompt_tokens, completion_tokens, prefix_nonce) in list(
             records.items()
         ):
-            cached_tokens = self._lwd_ledger.prefix_hits.get(request_id, 0)
-            usage = None
-            if completion_tokens is not None:
-                usage = LwdUsage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cached_tokens=cached_tokens,
-                )
             if event_queue is not None:
-                event_queue.put(
-                    {
-                        "type": "usage",
-                        "request_id": request_id,
-                        "usage": usage,
-                        "engine_index": self._lwd_engine_index,
-                        "prefix_nonce": prefix_nonce,
-                    }
+                cached_tokens = self._lwd_ledger.prefix_hits.get(request_id, 0)
+                self._lwd_usage_records.put(
+                    request_id,
+                    prefix_nonce,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
                 )
             records.pop(request_id, None)
             self._lwd_ledger.prefix_hits.pop(request_id, None)
+        if event_queue is None:
+            return
+        # Mark before put: even a queue failure must not turn the next engine
+        # step into a duplicate billing publication. The retained record stays
+        # queryable and its TTL/capacity alerts remain active until ACK.
+        for record in self._lwd_usage_records.take_unpublished():
+            try:
+                event_queue.put(record.to_event())
+            except Exception as exc:
+                fields = billing_alert_fields(
+                    reason="publish_failed",
+                    request_id=record.request_id,
+                    prefix_nonce=record.prefix_nonce,
+                    cloud_id=record.cloud_id,
+                    dp_idx=record.dp_idx,
+                    usage=record.usage,
+                    record_state=record.record_state,
+                )
+                fields["error"] = repr(exc)
+                log_billing_alert(fields)
 
     def _lwd_retire_finished_outputs(self, engine_core_outputs: Any) -> None:
         if not engine_core_outputs:
             return
         for outputs in engine_core_outputs.values():
             for request_id in outputs.finished_requests or ():
+                self._lwd_cancel_negotiation_waiter(request_id)
+                self._lwd_prompt_offsets.pop(request_id, None)
+                self._lwd_up_progress.pop(request_id, None)
                 self._lwd_ledger.retire_request(request_id)
             for output in outputs.outputs:
                 if output.finish_reason is not None:
+                    self._lwd_cancel_negotiation_waiter(output.request_id)
+                    self._lwd_prompt_offsets.pop(output.request_id, None)
+                    self._lwd_up_progress.pop(output.request_id, None)
                     self._lwd_ledger.retire_request(output.request_id)
 
     def _lwd_drain_irecv_completions(self) -> None:
@@ -1321,60 +1782,118 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     break
                 if (
                     isinstance(item, tuple)
-                    and len(item) == 3
-                    and item[0] == "refill_done"
+                    and len(item) == 5
+                    and item[1] == "refill_done"
                 ):
-                    self.scheduler.lwd_refill_done(str(item[1]), int(item[2]))
+                    if item[0] != connection:
+                        lwd_logger.error(
+                            "[LWD][cloud] drop cross-connection refill done: %r", item
+                        )
+                        continue
+                    if item[4] != self._lwd_connection_epochs.get(connection, 0):
+                        lwd_logger.error(
+                            "[LWD][cloud] ignore old-epoch refill done: %r", item
+                        )
+                        continue
+                    try:
+                        request_id = str(item[2])
+                        prefix_nonce = int(item[3])
+                    except (TypeError, ValueError, OverflowError):
+                        lwd_logger.error(
+                            "[LWD][cloud] drop invalid refill done: %r", item
+                        )
+                        continue
+                    self.scheduler.lwd_refill_done(request_id, prefix_nonce)
                     continue
                 if (
                     isinstance(item, tuple)
-                    and len(item) == 4
+                    and len(item) == 6
+                    and item[1] == "op_error"
+                ):
+                    if item[0] != connection:
+                        lwd_logger.error(
+                            "[LWD][cloud] drop cross-connection op error: %r", item
+                        )
+                        continue
+                    try:
+                        channel = LwdChannelType(item[2])
+                    except ValueError:
+                        lwd_logger.error("[LWD][cloud] drop invalid op error: %r", item)
+                        continue
+                    self._lwd_handle_op_error(
+                        connection,
+                        LwdChannelType(item[2]),
+                        item[3],
+                        item[4],
+                        item[5],
+                    )
+                    continue
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 5
                     and item[1] == "link_error"
                 ):
                     if item[0] != connection:
-                        raise ValueError(
-                            f"[LWD] cross-connection early-recv error on "
-                            f"{connection}: {item!r}"
+                        lwd_logger.error(
+                            "[LWD][cloud] drop cross-connection link error: %r", item
                         )
+                        continue
+                    if item[3] != self._lwd_connection_epochs.get(connection, 0):
+                        lwd_logger.error(
+                            "[LWD][cloud] ignore old-epoch link error: %r", item
+                        )
+                        continue
                     lwd_logger.error(
                         "[LWD][pre-recv] link error on %s at seqno=%s: %s "
-                        "(transient: retiring its requests, connection NOT "
-                        "failed)",
+                        "(transient: retiring only epoch=%d)",
                         connection,
                         item[2],
+                        item[4],
                         item[3],
                     )
-                    self._lwd_retire_connection_requests(connection)
+                    self._lwd_retire_connection_requests(connection, item[3])
                     continue
                 if isinstance(item, tuple) and len(item) == 4 and item[1] == "error":
                     if item[0] != connection:
-                        raise ValueError(
-                            f"[LWD] cross-connection early-recv error on "
-                            f"{connection}: {item!r}"
+                        lwd_logger.error(
+                            "[LWD][cloud] drop cross-connection early-recv error: %r",
+                            item,
                         )
+                        continue
                     self._lwd_fail_connection(connection, item[2], item[3])
                     continue
                 if (
                     isinstance(item, tuple)
-                    and len(item) == 2
+                    and len(item) == 3
                     and isinstance(item[0], tuple)
                 ):
-                    key, arrived = item
+                    key, arrived, owner_epoch = item
                     if len(key) != 3:
-                        raise ValueError(
-                            "[LWD] early-recv completion key must be "
-                            f"(connection, channel, seqno), got {key!r}"
+                        lwd_logger.error(
+                            "[LWD][cloud] drop invalid early-recv key: %r", key
                         )
+                        continue
                     if key[0] != connection:
-                        raise ValueError(
-                            f"[LWD] cross-connection early-recv completion on "
-                            f"{connection}: {item!r}"
+                        lwd_logger.error(
+                            "[LWD][cloud] drop cross-connection completion: %r", item
                         )
+                        continue
+                    if owner_epoch != self._lwd_connection_epochs.get(connection, 0):
+                        lwd_logger.error(
+                            "[LWD][cloud] ignore old-epoch completion: %r", item
+                        )
+                        continue
+                    try:
+                        self._lwd_note_arrived(key[0], key[2], arrived)
+                    except (TypeError, ValueError, OverflowError):
+                        lwd_logger.error(
+                            "[LWD][cloud] drop invalid early-recv arrival: %r", item
+                        )
+                        continue
                     watermark_items.append(key)
-                    self._lwd_note_arrived(key[0], key[2], arrived)
                     continue
-                raise ValueError(
-                    f"[LWD] unsupported early-recv completion item: {item!r}"
+                lwd_logger.error(
+                    "[LWD][cloud] drop unsupported early-recv item: %r", item
                 )
         if not watermark_items:
             return
