@@ -61,16 +61,52 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         self.device = device
         self._ucx_io: LwdBaseUcxChannelIo | None = None
 
+    def submit(self, request: LwdTransferRequest) -> LwdTransferFuture:
+        if request.op != "send":
+            return super().submit(request)
+        io = self._io()
+        if io is None:
+            return super().submit(request)
+        assert request.tensor is not None, "send requires tensor"
+        epoch, size = io.reserve_snapshot(request.tensor, request.aux_tensor)
+        request = replace(
+            request,
+            snapshot_epoch=epoch,
+            snapshot_bytes=size,
+            snapshot_reserved=True,
+        )
+        return super().submit(request)
+
+    def _release_snapshot(self, request: LwdTransferRequest) -> None:
+        if not request.snapshot_reserved:
+            return
+        request.snapshot_reserved = False
+        io = self._ucx_io
+        if io is not None:
+            io.release_snapshot(request.snapshot_bytes)
+
     def skip_seqno(self, seqno: int, *, count_abort: bool = True) -> None:
         # Inherited bookkeeping first (held-future failing, hole advance),
         # then arm the wire-level discard recv so the frame (which the
         # peer may already have sent) is dropped instead of occupying a
         # receive block forever.
         super().skip_seqno(seqno, count_abort=count_abort)
-        if self.op == "recv":
-            io = self._io()
-            if io is not None:
+        io = self._io()
+        if io is not None:
+            if self.op == "recv":
                 io.add_skipped(seqno)
+            else:
+                io.discard_send(seqno)
+
+    def reset_peer_baseline(self) -> None:
+        super().reset_peer_baseline()
+        if self._ucx_io is not None:
+            self._ucx_io.advance_snapshot_epoch()
+
+    def abort(self, error: BaseException) -> None:
+        super().abort(error)
+        if self._ucx_io is not None:
+            self._ucx_io.reset_epoch("connection abort")
 
     def shutdown(self, timeout: float | None = None) -> list[LwdTransferFuture]:
         finalized = super().shutdown(timeout=timeout)
@@ -142,6 +178,7 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         # the transport until the send completes).
         future = into or LwdTransferFuture(replace(req, tensor=None), [], None)
         io.submit_send(req.seqno, req.tensor, req.aux_tensor, req, future)
+        req.snapshot_reserved = False
         return future
 
     def _execute_recv(
