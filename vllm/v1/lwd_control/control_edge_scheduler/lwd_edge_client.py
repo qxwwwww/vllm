@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from vllm import envs
 from vllm.logger import init_logger
@@ -23,6 +25,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     HEADER_ENGINE_INDEX,
     HEADER_MM_ABI,
     HEADER_PROBE_NONCE,
+    GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     HEADER_PROTOCOL,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
@@ -90,6 +93,7 @@ class LwdEdgePrefixClient:
         self._connect_timeout = connect_timeout
         self._probe_timeout = probe_timeout
         self._drain_tasks: set[Any] = set()
+        self._usage_seen: dict[tuple[str, int], float] = {}
         api_key = envs.VLLM_LWD_CLOUD_API_KEY
         if api_key is not None and (
             not api_key
@@ -237,7 +241,13 @@ class LwdEdgePrefixClient:
                 )
             finally:
                 response.close()
-        return self._start_drain(request_id, response, _iter_sse_data(response.content))
+        return self._start_drain(
+            request_id,
+            response,
+            _iter_sse_data(response.content),
+            session=session,
+            route=(edge_id, cloud_id, dp_idx, probe_nonce),
+        )
 
     async def _post(
         self, path: str, session: Any, headers: dict[str, str], body: dict[str, Any]
@@ -301,10 +311,38 @@ class LwdEdgePrefixClient:
             raise RuntimeError("cloud prefix hit exceeds the prompt length")
         return probe
 
+    def _mark_usage_seen(self, key: tuple[str, int]) -> bool:
+        now = time.monotonic()
+        for old_key, recorded in tuple(self._usage_seen.items()):
+            if now - recorded > 3600.0:
+                self._usage_seen.pop(old_key, None)
+        if key in self._usage_seen:
+            return False
+        self._usage_seen[key] = now
+        while len(self._usage_seen) > 4096:
+            evicted, _ = next(iter(self._usage_seen.items()))
+            self._usage_seen.pop(evicted, None)
+            logger.error(
+                "BILLING_ALERT %s",
+                json.dumps({"reason": "edge_dedup_capacity", "request_id": evicted}),
+            )
+        return True
+
     def _start_drain(
-        self, request_id: str, response: Any, sse_data: AsyncIterator[str]
+        self,
+        request_id: str,
+        response: Any,
+        sse_data: AsyncIterator[str],
+        *,
+        session: Any = None,
+        route: tuple[int, int, int, int] | None = None,
+        usage_timeout_s: float = GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     ) -> asyncio.Task[None]:
-        task = asyncio.create_task(self._drain_stream(request_id, response, sse_data))
+        task = asyncio.create_task(
+            self._drain_stream(
+                request_id, response, sse_data, session, route, usage_timeout_s
+            )
+        )
         self._drain_tasks.add(task)
 
         def finish(completed: asyncio.Task[None]) -> None:
@@ -322,7 +360,13 @@ class LwdEdgePrefixClient:
         return task
 
     async def _drain_stream(
-        self, request_id: str, response: Any, sse_data: AsyncIterator[str]
+        self,
+        request_id: str,
+        response: Any,
+        sse_data: AsyncIterator[str],
+        session: Any = None,
+        route: tuple[int, int, int, int] | None = None,
+        usage_timeout_s: float = GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     ) -> None:
         usage: dict | None = None
         unavailable = False
@@ -342,6 +386,10 @@ class LwdEdgePrefixClient:
                     continue
                 if chunk.get("usage") is not None:
                     usage = chunk["usage"]
+            if usage is None and session is not None and route is not None:
+                usage = await self._recover_usage(
+                    session, request_id, route, usage_timeout_s
+                )
             if usage is None:
                 if unavailable:
                     logger.info(
@@ -353,6 +401,9 @@ class LwdEdgePrefixClient:
                         "[LWD][edge-client] usage missing in probe stream req=%s",
                         request_id,
                     )
+                return
+            key = (request_id, route[3] if route is not None else 0)
+            if not self._mark_usage_seen(key):
                 return
             details = usage.get("prompt_tokens_details") or {}
             logger.info(
@@ -372,6 +423,15 @@ class LwdEdgePrefixClient:
                 request_id,
                 exc_info=True,
             )
+            if session is not None and route is not None:
+                recovered = await self._recover_usage(
+                    session, request_id, route, usage_timeout_s
+                )
+                if recovered is not None:
+                    logger.info(
+                        "[LWD][edge-client] recovered usage after SSE failure req=%s",
+                        request_id,
+                    )
         finally:
             try:
                 response.close()
@@ -381,6 +441,77 @@ class LwdEdgePrefixClient:
                     request_id,
                     exc_info=True,
                 )
+
+    async def _recover_usage(
+        self,
+        session: Any,
+        request_id: str,
+        route: tuple[int, int, int, int],
+        timeout_s: float,
+    ) -> dict[str, Any] | None:
+        """Query only the original DP; ACK remains the billing sink's duty."""
+        edge_id, cloud_id, dp_idx, prefix_nonce = route
+        parts = urlsplit(self._control_url)
+        base = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        url = f"{base}/v1/lwd/usage/query"
+        body = {
+            "request_id": request_id,
+            "edge_id": edge_id,
+            "cloud_id": cloud_id,
+            "dp_idx": dp_idx,
+            "prefix_nonce": prefix_nonce,
+        }
+        headers = {"Accept": "application/json"}
+        if self._api_key is not None:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        deadline = time.monotonic() + timeout_s
+        attempt = 0
+        while time.monotonic() < deadline:
+            response = None
+            try:
+                response = await self._post_url(url, session, headers, body)
+                if response.status == 200:
+                    remaining = max(0.001, deadline - time.monotonic())
+                    result = await asyncio.wait_for(
+                        response.json(), min(self._probe_timeout, remaining)
+                    )
+                    status = result.get("status")
+                    if status == "not_found":
+                        return None
+                    usage = result.get("usage")
+                    if status == "finished" and isinstance(usage, dict):
+                        logger.error(
+                            "BILLING_ALERT %s",
+                            json.dumps(
+                                {
+                                    "reason": "usage_recovered_pending_transaction_ack",
+                                    "request_id": request_id,
+                                    "prefix_nonce": prefix_nonce,
+                                    "cloud_id": cloud_id,
+                                    "dp_idx": dp_idx,
+                                    "usage": usage,
+                                    "record_state": "recovered_unacked",
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                        return usage
+            except Exception:
+                logger.info(
+                    "[LWD][billing] usage query failed req=%s attempt=%d",
+                    request_id,
+                    attempt + 1,
+                    exc_info=True,
+                )
+            finally:
+                if response is not None:
+                    response.close()
+            delay = min(0.2 * (2 ** min(attempt, 2)), deadline - time.monotonic())
+            if delay <= 0:
+                break
+            await asyncio.sleep(delay)
+            attempt += 1
+        return None
 
     @staticmethod
     async def _read_error_body(response: Any, limit: int = 512) -> str:

@@ -313,7 +313,9 @@ class LwdGatewayActivationManager:
         inflight = self._inflight.pop(request_id, None)
         if inflight is None:
             return
-        if inflight.drain_task is None and inflight.future is not None:
+        if inflight.drain_task is not None:
+            inflight.drain_task.cancel()
+        if inflight.future is not None:
             inflight.future.cancel()
 
     def drain(self) -> list[LwdProbeCompletion]:

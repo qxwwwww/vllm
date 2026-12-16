@@ -21,6 +21,7 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
     _negotiate_lwd_protocol_headers,
     _required_decimal_header,
     _sse_data,
+    register_lwd_usage_routes,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import mm_abi_header_value
@@ -297,4 +298,11 @@ def create_lwd_gateway_control_app(
             events(), media_type="text/event-stream", headers=headers_out
         )
 
+    register_lwd_usage_routes(
+        app,
+        bridge,
+        cloud_id,
+        dp_idx,
+        command_timeout=probe_timeout,
+    )
     return app

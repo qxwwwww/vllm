@@ -32,6 +32,10 @@ from vllm.logger import init_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_answer import (
     lwd_answer_probe,
 )
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_usage_records import (
+    billing_alert_fields,
+    log_billing_alert,
+)
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     compute_processor_fingerprint,
@@ -87,6 +91,10 @@ class LwdCloudControlBridge:
         self._event_queue = event_queue
         self._probe_futures: dict[str, tuple[int, asyncio.Future[LwdProbeResult]]] = {}
         self._usage_futures: dict[str, _LwdUsageRegistration] = {}
+        self._usage_command_futures: dict[
+            str, tuple[int, asyncio.Future[dict[str, Any]]]
+        ] = {}
+        self._usage_command_seq = 0
         self._prefix_nonce = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()
@@ -102,11 +110,14 @@ class LwdCloudControlBridge:
         """Stop dispatching and fail all pending futures."""
         self._closed = True
         with self._lock:
-            pending = [future for _, future in self._probe_futures.values()] + [
-                registration.future for registration in self._usage_futures.values()
-            ]
+            pending = (
+                [future for _, future in self._probe_futures.values()]
+                + [registration.future for registration in self._usage_futures.values()]
+                + [future for _, future in self._usage_command_futures.values()]
+            )
             self._probe_futures.clear()
             self._usage_futures.clear()
+            self._usage_command_futures.clear()
             loop = self._loop
         alive = [future for future in pending if not future.done()]
         if loop is None or not alive:
@@ -204,6 +215,72 @@ class LwdCloudControlBridge:
     def registration(self, request_id: str) -> _LwdUsageRegistration | None:
         with self._lock:
             return self._usage_futures.get(request_id)
+
+    async def query_usage(
+        self,
+        request_id: str,
+        dp_idx: int,
+        prefix_nonce: int,
+        *,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Query the exact DP that served this request generation."""
+        return await self._usage_command(
+            "usage_query", request_id, dp_idx, prefix_nonce, timeout=timeout
+        )
+
+    async def ack_usage(
+        self,
+        request_id: str,
+        dp_idx: int,
+        prefix_nonce: int,
+        *,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """ACK one generation on its original DP; replay is harmless."""
+        return await self._usage_command(
+            "usage_ack", request_id, dp_idx, prefix_nonce, timeout=timeout
+        )
+
+    async def _usage_command(
+        self,
+        kind: str,
+        request_id: str,
+        dp_idx: int,
+        prefix_nonce: int,
+        *,
+        timeout: float,
+    ) -> dict[str, Any]:
+        if not 0 <= dp_idx < len(self._command_queues):
+            raise IndexError(f"invalid cloud DP index {dp_idx}")
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("cloud control plane stopped")
+            self._loop = loop
+            self._usage_command_seq += 1
+            reply_key = (
+                f"{request_id}#usage:{prefix_nonce}:{self._usage_command_seq}"
+            )
+            future: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._usage_command_futures[reply_key] = (dp_idx, future)
+        try:
+            self._command_queues[dp_idx].put(
+                {
+                    "type": kind,
+                    "request_id": request_id,
+                    "prefix_nonce": prefix_nonce,
+                    "engine_index": dp_idx,
+                    "reply_key": reply_key,
+                }
+            )
+            return await asyncio.wait_for(future, timeout)
+        except BaseException:
+            with self._lock:
+                registered = self._usage_command_futures.get(reply_key)
+                if registered is not None and registered[1] is future:
+                    self._usage_command_futures.pop(reply_key, None)
+            raise
 
     async def wait_usage(
         self,
@@ -306,6 +383,8 @@ class LwdCloudControlBridge:
             with self._lock:
                 if kind == "probe":
                     registered = request_id in self._probe_futures
+                elif kind in ("usage_query_result", "usage_ack_result"):
+                    registered = event.get("reply_key") in self._usage_command_futures
                 else:
                     registered = request_id in self._usage_futures
                 loop = self._loop
@@ -322,12 +401,29 @@ class LwdCloudControlBridge:
                     kind,
                     request_id,
                 )
+                if kind == "usage":
+                    self._log_orphan_usage(event, "orphan_no_waiter_or_loop")
                 continue
             try:
                 loop.call_soon_threadsafe(self._deliver_event, event)
             except RuntimeError:
                 logger.info("[LWD][ctrl] dispatch stopping: loop closed")
+                if kind == "usage":
+                    self._log_orphan_usage(event, "orphan_event_loop_closed")
                 return
+
+    @staticmethod
+    def _log_orphan_usage(event: dict[str, Any], reason: str) -> None:
+        fields = billing_alert_fields(
+            reason=reason,
+            request_id=str(event.get("request_id") or ""),
+            prefix_nonce=int(event.get("prefix_nonce") or 0),
+            cloud_id=event.get("cloud_id"),
+            dp_idx=event.get("engine_index"),
+            usage=event.get("usage"),
+            record_state=str(event.get("record_state") or "published_unacked"),
+        )
+        log_billing_alert(fields)
 
     def _deliver_event(self, event: dict[str, Any]) -> None:
         """Settle futures only on the event-loop thread."""
@@ -347,14 +443,30 @@ class LwdCloudControlBridge:
             else:
                 future.set_exception(RuntimeError(event.get("error") or "probe failed"))
             return
+        if kind in ("usage_query_result", "usage_ack_result"):
+            with self._lock:
+                registered = self._usage_command_futures.get(event.get("reply_key"))
+                if registered is None or registered[0] != event.get("engine_index"):
+                    return
+                self._usage_command_futures.pop(event.get("reply_key"), None)
+                command_future = registered[1]
+            if not command_future.done():
+                command_future.set_result(event)
+            return
         if kind in ("usage_start", "usage"):
             with self._lock:
                 registration = self._usage_futures.get(request_id)
             if registration is None:
+                if kind == "usage":
+                    self._log_orphan_usage(event, "orphan_registration_released")
                 return
             if registration.prefix_nonce != event.get("prefix_nonce"):
+                if kind == "usage":
+                    self._log_orphan_usage(event, "orphan_nonce_mismatch")
                 return
             if registration.engine_index != event.get("engine_index"):
+                if kind == "usage":
+                    self._log_orphan_usage(event, "orphan_wrong_dp")
                 if registration.gateway:
                     logger.error(
                         "[LWD][ctrl] reject gateway usage from wrong DP req=%s "
@@ -374,6 +486,7 @@ class LwdCloudControlBridge:
                 logger.warning(
                     "[LWD][ctrl] usage event arrived too late req=%s", request_id
                 )
+                self._log_orphan_usage(event, "orphan_late_after_delivery")
                 return
             future.set_result(event.get("usage"))
 
@@ -387,10 +500,12 @@ class LwdCloudControlProcessor:
         pending_queue: Any,
         event_queue: Any,
         poll_budget: int = _CLOUD_PROBE_POLL_BUDGET,
+        usage_handler: Any = None,
     ) -> None:
         self._pending_queue = pending_queue
         self._event_queue = event_queue
         self._poll_budget = poll_budget
+        self._usage_handler = usage_handler
 
     def poll(self, coordinator: Any) -> int:
         consumed = 0
@@ -400,9 +515,11 @@ class LwdCloudControlProcessor:
             except queue.Empty:
                 break
             consumed += 1
-            if command.get("type") != "probe":
-                continue
-            self._event_queue.put(lwd_answer_probe(command, coordinator))
+            kind = command.get("type")
+            if kind == "probe":
+                self._event_queue.put(lwd_answer_probe(command, coordinator))
+            elif kind in ("usage_query", "usage_ack") and self._usage_handler:
+                self._event_queue.put(self._usage_handler(command))
         return consumed
 
 
@@ -443,6 +560,84 @@ def _required_decimal_header(headers: Mapping[str, str], name: str) -> int:
     if not (value.isascii() and value.isdecimal()):
         raise ValueError(f"{name} must be a non-negative ASCII decimal integer")
     return int(value)
+
+
+def register_lwd_usage_routes(
+    app: FastAPI,
+    bridge: LwdCloudControlBridge,
+    cloud_id: int,
+    dp_idx: int,
+    *,
+    command_timeout: float,
+) -> None:
+    """Expose generation-scoped recovery on this listener's original DP."""
+
+    async def parse_usage_request(request: Request) -> tuple[str, int, str]:
+        body = await request.json()
+        if not isinstance(body, Mapping):
+            raise ValueError("request body must be a JSON object")
+        request_id = body.get("request_id")
+        edge_id = body.get("edge_id")
+        prefix_nonce = body.get("prefix_nonce")
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("request_id must be a non-empty string")
+        if type(edge_id) is not int or edge_id < 0:
+            raise ValueError("edge_id must be a non-negative integer")
+        if type(prefix_nonce) is not int or prefix_nonce < 0:
+            raise ValueError("prefix_nonce must be a non-negative integer")
+        for name, expected in (("cloud_id", cloud_id), ("dp_idx", dp_idx)):
+            if name in body and body[name] != expected:
+                raise ValueError(f"{name} does not match this DP listener")
+        canonical_id = wrap_req_id(edge_id, request_id)
+        return canonical_id, prefix_nonce, request_id
+
+    def response_payload(result: dict[str, Any], display_id: str) -> dict[str, Any]:
+        payload = {
+            key: value
+            for key, value in result.items()
+            if key not in ("type", "reply_key", "request_id", "usage")
+        }
+        usage = result.get("usage")
+        payload["request_id"] = display_id
+        if "usage" in result:
+            payload["usage"] = (
+                usage.to_openai_dict() if isinstance(usage, LwdUsage) else usage
+            )
+        return payload
+
+    @app.post("/v1/lwd/usage/query")
+    async def query_usage(request: Request) -> Any:
+        try:
+            canonical_id, prefix_nonce, display_id = await parse_usage_request(request)
+            result = await bridge.query_usage(
+                canonical_id, dp_idx, prefix_nonce, timeout=command_timeout
+            )
+            return JSONResponse(response_payload(result, display_id))
+        except ValueError as exc:
+            return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+        except TimeoutError as exc:
+            return JSONResponse(
+                {"error": f"usage query timeout: {exc}"}, status_code=503
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[LWD][billing] usage query failed")
+            return JSONResponse({"error": str(exc)}, status_code=503)
+
+    @app.post("/v1/lwd/usage/ack")
+    async def ack_usage(request: Request) -> Any:
+        try:
+            canonical_id, prefix_nonce, display_id = await parse_usage_request(request)
+            result = await bridge.ack_usage(
+                canonical_id, dp_idx, prefix_nonce, timeout=command_timeout
+            )
+            return JSONResponse(response_payload(result, display_id))
+        except ValueError as exc:
+            return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+        except TimeoutError as exc:
+            return JSONResponse({"error": f"usage ACK timeout: {exc}"}, status_code=503)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[LWD][billing] usage ACK failed")
+            return JSONResponse({"error": str(exc)}, status_code=503)
 
 
 def create_lwd_cloud_control_app(
@@ -599,6 +794,13 @@ def create_lwd_cloud_control_app(
             events(), media_type="text/event-stream", headers=headers_out
         )
 
+    register_lwd_usage_routes(
+        app,
+        bridge,
+        cloud_id,
+        dp_idx,
+        command_timeout=probe_timeout,
+    )
     return app
 
 

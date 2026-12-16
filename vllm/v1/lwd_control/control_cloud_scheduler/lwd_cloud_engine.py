@@ -43,6 +43,11 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdProbeQueryAdapter,
     init_lwd_prefix_cache,
 )
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_usage_records import (
+    LwdUsageRecordStore,
+    billing_alert_fields,
+    log_billing_alert,
+)
 from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
     lwd_build_probe_responder,
     lwd_prefix_replay_start,
@@ -243,6 +248,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
         self.scheduler.lwd_hash_block_size = self._lwd_hash_block_size
         prefix_hash_block_size = self._lwd_hash_block_size
+        self._lwd_engine_index = int(
+            self.vllm_config.parallel_config.data_parallel_index
+        )
+        self._lwd_usage_records = LwdUsageRecordStore(
+            cloud_id=self.lwd_config.instance_id,
+            dp_idx=self._lwd_engine_index,
+        )
+        self._lwd_usage_alert_stop = threading.Event()
         coordination = self.lwd_config.coordination
         self._lwd_probe_query = None
         # The probe query serves probes whenever coordination is enabled,
@@ -286,6 +299,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 self._lwd_coord_pending,
                 self.cloud_control_event_queue,
                 poll_budget=coordination.probe_poll_budget,
+                usage_handler=self._lwd_answer_usage_command,
             )
             assert self._lwd_probe_query is not None
             (
@@ -328,19 +342,52 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # Business messages are handed to the engine input queue. Request,
         # reservation, routing and coordinator state therefore have one owner:
         # the engine thread, same as the native scheduler and KV manager.
+        self._lwd_connection_epochs: dict[LwdConnectionId, int] = {}
+        self._lwd_negotiation_timeout_s = (
+            coordination.prefix_negotiation_timeout_s if coordination is not None else 90.0
+        )
+        self._lwd_negotiation_waiters: dict[str, _LwdNegotiationWaiter] = {}
+        self._lwd_down_metadata: dict[
+            LwdConnectionId, dict[int, LwdC2eNotify]
+        ] = {}
+        self._lwd_down_metadata_times: dict[LwdConnectionId, dict[int, float]] = {}
+        self._lwd_discarded_seqnos: dict[LwdConnectionId, set[int]] = {}
+        self._lwd_deferred_down_errors: dict[
+            tuple[LwdConnectionId, int, int], str
+        ] = {}
+        self._lwd_prompt_offsets: dict[str, int] = {}
+        self._lwd_up_progress: dict[str, float] = {}
+        self._lwd_last_up_progress_sweep = 0.0
+        host_plane = self.lwd_config.topology.deployment.data_plane_host
+        self._lwd_request_idle_timeout_s = (
+            host_plane.request_idle_timeout_s if host_plane is not None else 15.0
+        )
+        self._lwd_up_recovery = LwdSeqnoRecovery(
+            "lwd_up",
+            self._lwd_send_seqno_query,
+            self._lwd_schedule_seqno_discard,
+            self._lwd_reset_connection,
+            gap_timeout_s=(
+                host_plane.control_gap_timeout_s if host_plane is not None else 5.0
+            ),
+            query_timeout_s=(
+                host_plane.control_query_timeout_s if host_plane is not None else 2.0
+            ),
+        )
         plane = self._lwd_start_control_plane()
+        self._lwd_boot_id = uuid.uuid4().hex[:16]
+        self._lwd_last_heartbeat_at = 0.0
+        self._lwd_hello_interval_s = LWD_HELLO_INTERVAL_S
+        plane.set_liveness_tick(self._lwd_control_io_tick)
         lwd_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
         # Liveness epoch (peer-restart line): random per process launch; the
         # edge treats a change of it as "this cloud DP restarted".
-        self._lwd_boot_id = uuid.uuid4().hex[:16]
-        self._lwd_hello_interval_s = LWD_HELLO_INTERVAL_S
-        self._lwd_last_heartbeat_at = 0.0
         self._lwd_heartbeat_stop = threading.Event()
         threading.Thread(
-            target=self._lwd_heartbeat_thread,
-            name="lwd-cloud-heartbeat",
+            target=self._lwd_usage_alert_loop,
+            name="lwd-usage-alerts",
             daemon=True,
         ).start()
 
@@ -999,6 +1046,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 notify.prefix_nonce,
             )
             return
+        self._lwd_prompt_offsets.pop(request_id, None)
+        self._lwd_up_progress.pop(request_id, None)
+        self._lwd_cancel_negotiation_waiter(request_id)
         self.scheduler._lwd_refill_gate.discard(request_id)
         self.scheduler._lwd_refill_pending.pop(request_id, None)
         reservations = getattr(self.scheduler, "lwd_prefix_reservations", None)

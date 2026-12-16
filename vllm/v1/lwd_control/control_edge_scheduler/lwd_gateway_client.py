@@ -109,7 +109,17 @@ class LwdGatewayClient(LwdEdgePrefixClient):
         except BaseException:
             response.close()
             raise
-        drain_task = self._start_drain(request_id, response, sse_data)
+        route = None
+        if probe.cloud_id is not None and probe.engine_index is not None:
+            route = (edge_id, probe.cloud_id, probe.engine_index, prefix_nonce)
+        drain_task = self._start_drain(
+            request_id,
+            response,
+            sse_data,
+            session=session,
+            route=route,
+            usage_timeout_s=self._usage_execution_timeout_ms(max_tokens) / 1000,
+        )
         return LwdGatewayActivation(probe, prefix_nonce, drain_task)
 
     async def _read_startup(

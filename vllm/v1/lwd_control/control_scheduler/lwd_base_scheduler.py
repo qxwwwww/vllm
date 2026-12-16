@@ -206,9 +206,9 @@ class LwdBaseScheduler(AsyncScheduler):
         ``self._free_request(request)`` directly, aborts/errors arrive via
         ``finish_requests``; both converge here, so the snapshot must be
         taken in this single choke point (finish_requests would miss most
-        normal endings). The engine consumes ``lwd_finished_records``
-        (removing entries as it publishes usage); without this snapshot the
-        ledger stays empty and usage events are never published.
+        normal endings). The cloud engine moves these short-lived snapshots
+        into its ACKed usage store; without this snapshot usage is never
+        published. Inference/KV cleanup never waits for that store or an ACK.
         """
         try:
             records = self.lwd_finished_records
@@ -225,12 +225,6 @@ class LwdBaseScheduler(AsyncScheduler):
                 completion_tokens,
                 getattr(request, "lwd_prefix_nonce", 0),
             )
-            if len(records) > 1024:
-                for stale in list(records)[:256]:
-                    records.pop(stale, None)
-                lwd_logger.warning(
-                    "[Lwd][coord] finished-record table full; evicted oldest"
-                )
         except AttributeError:
             # Edge schedulers keep no finished-record ledger.
             pass
