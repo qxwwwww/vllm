@@ -43,6 +43,7 @@ import threading
 import time
 import traceback
 from collections import deque
+from typing import Any
 
 from vllm.logger import init_logger
 from vllm.v1.lwd_comm.data_comm import ucx_shm as shm
@@ -126,6 +127,11 @@ class _Session:
         for i in range(self._n_recv):
             self._free_recv.put(i)
         self._pending_recvs: deque[tuple[int, int]] = deque()  # (tag, op_id)
+        # Posted recvs are indexed by the engine op_id, while UCX cancel uses
+        # the channel op's own op_id. The lock also closes the immediate-
+        # completion race between recv_into() and registering the returned op.
+        self._recv_ops: dict[int, Any] = {}
+        self._recv_ops_lock = threading.Lock()
         # cpl ring producer mutex: lib IO completion callbacks and the pump
         # thread (status changes) write concurrently. Multiple producers in
         # one process must serialize locally, or concurrent overwrites drop
@@ -165,24 +171,39 @@ class _Session:
     # ------------------------------------------------------------------ #
     def on_send_done(self, op_id: int):
         def cb(op) -> None:  # noqa: ANN001
+            if op.cancelled:
+                err = shm.CPL_ERR_CANCELLED
+            elif op.link_broken:
+                err = shm.CPL_ERR_BROKEN
+            else:
+                err = 0 if op.error is None else shm.CPL_ERR_FAILED
             self._cpl(
                 shm.CPL_SEND_DONE,
                 op_id=op_id,
                 size=op.size,
-                err=0 if op.error is None else 1,
+                err=err,
             )
 
         return cb
 
     def on_recv_done(self, op_id: int, block_idx: int):
         def cb(op) -> None:  # noqa: ANN001
+            with self._recv_ops_lock:
+                self._recv_ops.pop(op_id, None)
             # Posting the completion transfers the block to the engine on
-            # both success and error. Only CMD_RECV_RELEASE returns it.
+            # success, failure and directed cancellation. Only CMD_RECV_RELEASE
+            # returns it, so cancelled posted recvs reuse normal block recycling.
+            if op.cancelled:
+                err = shm.CPL_ERR_CANCELLED
+            elif op.link_broken:
+                err = shm.CPL_ERR_BROKEN
+            else:
+                err = 0 if op.error is None else shm.CPL_ERR_FAILED
             self._cpl(
                 shm.CPL_RECV_DONE,
                 op_id=op_id,
                 size=op.size,
-                err=0 if op.error is None else 1,
+                err=err,
                 block_idx=block_idx,
             )
 
@@ -224,7 +245,10 @@ class _Session:
                 if ready != last_ready or broken != last_broken:
                     last_ready, last_broken = ready, broken
                     self.seg.set_status(ready, broken)
-                    self._cpl(shm.CPL_READY if ready else shm.CPL_BROKEN)
+                    self._cpl(
+                        shm.CPL_READY if ready else shm.CPL_BROKEN,
+                        size=self._ch.epoch,
+                    )
                 # 3) wait for wake-up (100ms timeout as a fallback status
                 #    poll). Read only when select reports readable: the fd is
                 #    blocking, so an unconditional read would block forever,
@@ -254,7 +278,7 @@ class _Session:
         _r: int,
         tag: int,
         block_idx: int,
-        _r2: int,
+        epoch: int,
         size: int,
         op_id: int,
     ) -> None:
@@ -265,7 +289,11 @@ class _Session:
                 )
                 return
             self._ch.send(
-                tag, self.seg.staging_addr(block_idx), size, cb=self.on_send_done(op_id)
+                tag,
+                self.seg.staging_addr(block_idx),
+                size,
+                cb=self.on_send_done(op_id),
+                epoch=None if epoch == 0xFFFFFFFF else epoch,
             )
         elif kind == shm.CMD_RECV:
             if self._n_recv == 0:
@@ -274,7 +302,12 @@ class _Session:
             self._pending_recvs.append((tag, op_id))
             self._serve_pending_recvs()
         elif kind == shm.CMD_RECV_DISCARD:
-            self._ch.recv(tag, cb=None)
+            if op_id:
+                self._discard_recv(tag, op_id, epoch)
+            else:
+                self._ch.add_recv_tombstone(tag, epoch=epoch)
+        elif kind == shm.CMD_RETIRE_TOMBSTONE:
+            self._ch.retire_recv_tombstone(tag, op_id)
         elif kind == shm.CMD_RECV_RELEASE:
             if 0 <= block_idx < self._n_recv:
                 self._free_recv.put(block_idx)
@@ -283,6 +316,26 @@ class _Session:
             self._ch.fail(RuntimeError("engine-side fatal"))
         elif kind == shm.CMD_CLOSE:
             self._stopped = True
+
+    def _discard_recv(self, tag: int, op_id: int, epoch: int) -> None:
+        """Cancel one engine recv without failing the channel.
+
+        The pump removes an unposted request directly. A posted request is
+        handed to the UCX IO thread, which decides whether cancellation or
+        normal completion wins and emits the completion in either case.
+        """
+        try:
+            self._pending_recvs.remove((tag, op_id))
+        except ValueError:
+            pass
+        else:
+            self._ch.add_recv_tombstone(tag, epoch=epoch)
+            self._cpl(shm.CPL_RECV_DISCARDED, op_id=op_id)
+            return
+        with self._recv_ops_lock:
+            channel_op = self._recv_ops.get(op_id)
+        if channel_op is not None:
+            self._ch.discard_recv(tag, channel_op.op_id, epoch=epoch)
 
     def _serve_pending_recvs(self) -> None:
         """Re-post pending RECVs in FIFO order whenever a free recv block
@@ -297,12 +350,14 @@ class _Session:
             except queue.Empty:
                 return
             tag, op_id = self._pending_recvs.popleft()
-            self._ch.recv_into(
-                tag,
-                self.seg.recv_addr(idx),
-                self._block_bytes,
-                cb=self.on_recv_done(op_id, idx),
-            )
+            with self._recv_ops_lock:
+                channel_op = self._ch.recv_into(
+                    tag,
+                    self.seg.recv_addr(idx),
+                    self._block_bytes,
+                    cb=self.on_recv_done(op_id, idx),
+                )
+                self._recv_ops[op_id] = channel_op
 
     def _teardown(self) -> None:
         with contextlib.suppress(Exception):

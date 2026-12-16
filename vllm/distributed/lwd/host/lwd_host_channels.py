@@ -128,6 +128,9 @@ class LwdHostLinkPlan:
     down_block_mb: int
     qos: LwdQosDataPlane
     sidecar: bool
+    snapshot_max_batches: int
+    snapshot_max_bytes: int
+    recv_timeout_s: float
 
 
 def lwd_data_plane_comm() -> str:
@@ -359,6 +362,7 @@ def _register_peer_restart(
         handler(connection, channel, op, drop_early_recv)
 
     io.on_peer_restart(on_restart)
+    io.on_broken(lambda _error: on_restart())
 
 
 def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
@@ -509,6 +513,7 @@ def lwd_init_host_channels() -> None:
     )
 
     qos = _qos_data_plane()
+    host_plane = _host_plane()
     plan = LwdHostLinkPlan(
         role=role,
         device=get_current_vllm_config().device_config.device_type,
@@ -516,6 +521,9 @@ def lwd_init_host_channels() -> None:
         down_block_mb=down_block_mb,
         qos=qos,
         sidecar=_sidecar,
+        snapshot_max_batches=host_plane.snapshot_max_batches,
+        snapshot_max_bytes=host_plane.snapshot_max_bytes,
+        recv_timeout_s=host_plane.recv_timeout_s,
     )
     data_ports = [_require_data_port(conn) for conn in endpoint_conns]
     for conn, data_port in zip(endpoint_conns, data_ports, strict=True):
@@ -644,6 +652,9 @@ def _build_connection_ios(
                     traffic_class=plan.qos.traffic_class,
                     sl=plan.qos.sl,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
+                    snapshot_max_batches=plan.snapshot_max_batches,
+                    snapshot_max_bytes=plan.snapshot_max_bytes,
+                    recv_timeout_s=plan.recv_timeout_s,
                 ),
             )
             # Peer-restart recovery (embedded): the transport's session

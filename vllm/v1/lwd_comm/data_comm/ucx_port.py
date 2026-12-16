@@ -21,8 +21,8 @@ surface used by the assembly layer:
     reuse (pool depth = in-flight cap, carries backpressure);
   * send / recv / fail -- data and protocol error paths;
   * wait_ready / close -- lifecycle;
-  * recv_discard (optional in daemon, absent in embedded) -- discard
-    pre-post for skip.
+  * recv_discard (daemon skip) / discard_recv (directed cancel) -- local
+    seqno recovery without tearing down the channel.
 """
 
 from __future__ import annotations
@@ -62,7 +62,14 @@ class LwdUcxTransportPort(Protocol):
         ...
 
     def send(
-        self, tag: int, addr: int, size: int, *, ref: Any = None, cb: Any = None
+        self,
+        tag: int,
+        addr: int,
+        size: int,
+        *,
+        ref: Any = None,
+        cb: Any = None,
+        epoch: int | None = None,
     ) -> Any:
         """Send size bytes starting at addr; returns a completion handle."""
         ...
@@ -262,6 +269,9 @@ class _PortOp:
 
     __slots__ = (
         "tag",
+        "op_id",
+        "cancelled",
+        "link_broken",
         "size",
         "data",
         "error",
@@ -275,6 +285,9 @@ class _PortOp:
 
     def __init__(self, tag: int, cb: Any = None) -> None:
         self.tag = tag
+        self.op_id = 0  # assigned by LwdUcxDaemonPort before submission
+        self.cancelled = False
+        self.link_broken = False
         self.size = 0
         self.data: Any = None
         self.error: BaseException | None = None
@@ -387,6 +400,7 @@ class LwdUcxDaemonPort:
         self._pending_recycle: list[_PortOp] = []
         self._rel_retry: list[int] = []  # recv blocks to release again
         self._next_op_id = 1
+        self._epoch = 0  # daemon channel transport generation, carried by status cpls
         self._key = 0  # filled from the attach reply; used by DETACH
         # cmd ring producer mutex: the engine-side sender/dispatcher/compute
         # threads all send commands, and the ring's SPSC contract only
@@ -509,7 +523,14 @@ class LwdUcxDaemonPort:
             self._staging_cond.notify()
 
     def send(
-        self, tag: int, addr: int, size: int, *, ref: Any = None, cb: Any = None
+        self,
+        tag: int,
+        addr: int,
+        size: int,
+        *,
+        ref: Any = None,
+        cb: Any = None,
+        epoch: int | None = None,
     ) -> _PortOp:
         if self._stopped:
             raise RuntimeError("daemon port closed")
@@ -518,10 +539,18 @@ class LwdUcxDaemonPort:
         with self._staging_cond:
             op._staging = self._leased_staging[idx]
         op_id = self._next_op_id
+        op.op_id = op_id
         self._next_op_id += 1
         self._ops[op_id] = op
         try:
-            self._cmd(_shm.CMD_SEND, tag=tag, block_idx=idx, size=size, op_id=op_id)
+            self._cmd(
+                _shm.CMD_SEND,
+                tag=tag,
+                block_idx=idx,
+                size=size,
+                op_id=op_id,
+                epoch=0xFFFFFFFF if epoch is None else epoch,
+            )
         except Exception:
             self._ops.pop(op_id, None)
             raise
@@ -532,6 +561,7 @@ class LwdUcxDaemonPort:
             raise RuntimeError("daemon port closed")
         op = _PortOp(tag, cb=cb)
         op_id = self._next_op_id
+        op.op_id = op_id
         self._next_op_id += 1
         self._ops[op_id] = op
         # A full cmd ring makes a pre-post merely deferrable (retry once the
@@ -549,10 +579,22 @@ class LwdUcxDaemonPort:
                 time.sleep(0.01)
 
     def recv_discard(self, tag: int) -> None:
-        """Pre-post a discard receive (skip path; takes no recv block and
-        yields no cpl)."""
+        """Install a skip tombstone without taking a recv block or yielding a cpl."""
+        self.add_recv_tombstone(tag)
+
+    def add_recv_tombstone(self, tag: int, *, epoch: int = 0) -> None:
         if not self._stopped:
-            self._cmd(_shm.CMD_RECV_DISCARD, tag=tag)
+            self._cmd(_shm.CMD_RECV_DISCARD, tag=tag, epoch=epoch)
+
+    def discard_recv(self, tag: int, op_id: int, *, epoch: int = 0) -> None:
+        """Ask the daemon to cancel one recv and drop its late frame."""
+        if not self._stopped:
+            self._cmd(_shm.CMD_RECV_DISCARD, tag=tag, op_id=op_id, epoch=epoch)
+
+    def retire_recv_tombstone(self, tag: int, epoch: int) -> None:
+        """Forward sender convergence to the daemon's embedded UCX channel."""
+        if not self._stopped:
+            self._cmd(_shm.CMD_RETIRE_TOMBSTONE, tag=tag, op_id=epoch)
 
     def fail(self, reason: BaseException | str) -> None:
         logger.error("[ucx-port] fail: %s", reason)
@@ -571,6 +613,10 @@ class LwdUcxDaemonPort:
             if self._stopped or time.monotonic() >= deadline:
                 return False
         return True
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
 
     @property
     def ready(self) -> bool:
@@ -675,6 +721,8 @@ class LwdUcxDaemonPort:
                 # Ascend callback may also return this exact lease.
                 op._staging.release()
                 op._staging = None
+            op.cancelled = err == _shm.CPL_ERR_CANCELLED
+            op.link_broken = err == _shm.CPL_ERR_BROKEN
             op._finish(size=size, err=err)
         elif kind == _shm.CPL_RECV_DONE:
             op = self._ops.pop(op_id, None)
@@ -683,15 +731,25 @@ class LwdUcxDaemonPort:
                 return
             op.block_idx = block_idx
             if err:
+                op.cancelled = err == _shm.CPL_ERR_CANCELLED
+                op.link_broken = err == _shm.CPL_ERR_BROKEN
                 op._finish(err=err)
                 self._release_recv(block_idx)
                 return
             op._finish(size=size, data=self._require_seg().recv_view(block_idx, size))
             op._recycle_t0 = time.monotonic()
             self._pending_recycle.append(op)
+        elif kind == _shm.CPL_RECV_DISCARDED:
+            op = self._ops.pop(op_id, None)
+            if op is None:
+                return
+            op.cancelled = True
+            op._finish(error=RuntimeError(f"recv seqno {op.tag} discarded on timeout"))
         elif kind == _shm.CPL_READY:
+            self._epoch = size
             self._ready.set()
         elif kind == _shm.CPL_BROKEN:
+            self._epoch = size
             self._ready.clear()
         elif kind == _shm.CPL_CLOSED:
             self._stopped = True

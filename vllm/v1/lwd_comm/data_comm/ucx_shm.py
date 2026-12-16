@@ -40,13 +40,13 @@ import struct
 import sys
 from functools import cache
 
-# cmd slot: kind,rsv,tag,block_idx,rsv,size,op_id
+# cmd slot: kind,rsv,tag,block_idx,epoch,size,op_id
 _CMD_ENTRY = struct.Struct("!IIQIIQQ")
-# cpl slot: kind,rsv,op_id,size,err,block_idx (RECV_DONE only, else 0)
+# cpl slot: kind,rsv,op_id,size,err,block_idx (RECV_DONE carries a recv block)
 _CPL_ENTRY = struct.Struct("!IIQQII")
 
 _MAGIC = 0x4C5744554358444D  # "LWDUCXDM"
-PROTOCOL_VERSION = 3  # shared by the control handshake and shm header
+PROTOCOL_VERSION = 6  # shared by the control handshake and shm header
 _PAGE = 4096
 _H_SIZE = 128
 # header field offsets (magic u64 at 0; the rest u32, packed explicitly by
@@ -67,16 +67,24 @@ _H_BLOCK_BYTES = 8  # u32 (<=4GB; a block is far smaller)
 # cmd kinds
 CMD_SEND = 1  # tag/block_idx/size/op_id: send a staging block
 CMD_RECV = 2  # tag/op_id: pre-posted recv (delivered via recv block)
-CMD_RECV_DISCARD = 3  # tag: pre-posted discard recv (skip; takes no recv block)
+CMD_RECV_DISCARD = 3  # tag/op_id: skip tombstone (0) or cancel one recv op
 CMD_RECV_RELEASE = 4  # block_idx: engine returns the recv block when done
 CMD_FAIL = 5  # unrecoverable application error (broken-link cleanup)
 CMD_CLOSE = 6  # orderly channel shutdown
+CMD_RETIRE_TOMBSTONE = 7  # tag/op_id: retire one recv tombstone at transport epoch
 # cpl kinds
 CPL_SEND_DONE = 1  # op_id/size/err: send complete (implies staging block return)
 CPL_RECV_DONE = 2  # op_id/size/err/block_idx (engine H2D uses block_idx if err=0)
 CPL_READY = 3  # link is ready
 CPL_BROKEN = 4  # broken link
 CPL_CLOSED = 5  # channel shut down
+CPL_RECV_DISCARDED = 6  # op_id: cancelled before UCX post; no recv block
+
+# CPL_SEND_DONE/CPL_RECV_DONE error values. A directed cancel still carries
+# its recv block, so the engine reuses the normal error-completion recycling path.
+CPL_ERR_FAILED = 1
+CPL_ERR_CANCELLED = 2
+CPL_ERR_BROKEN = 3
 
 _DEFAULT_CMD_SLOTS = 1024  # need headroom when drain lags (256 slots once overflowed)
 _DEFAULT_CPL_SLOTS = 4096
@@ -238,7 +246,13 @@ class LwdUcxShmSegment:
 
     # -- SPSC rings --------------------------------------------------------
     def cmd_put(
-        self, kind: int, tag: int = 0, block_idx: int = 0, size: int = 0, op_id: int = 0
+        self,
+        kind: int,
+        tag: int = 0,
+        block_idx: int = 0,
+        size: int = 0,
+        op_id: int = 0,
+        epoch: int = 0,
     ) -> None:
         self._put(
             self.cmd_off,
@@ -246,7 +260,7 @@ class LwdUcxShmSegment:
             _CMD_ENTRY,
             _H_CMD_TAIL,
             _H_CMD_HEAD,
-            (kind, 0, tag, block_idx, 0, size, op_id),
+            (kind, 0, tag, block_idx, epoch, size, op_id),
         )
 
     def cmd_get(self) -> tuple | None:
