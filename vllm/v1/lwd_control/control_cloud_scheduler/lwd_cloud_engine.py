@@ -1159,7 +1159,21 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             getattr(msg, "seqno", "-"),
         )
         connection_id = self._lwd_connection_of(peer)
+        if isinstance(msg, LwdSeqnoDiscardRequest):
+            self._lwd_handle_seqno_query(peer, msg)
+            return
+        if isinstance(msg, LwdSeqnoDiscardResponse):
+            self._lwd_handle_seqno_response(peer, msg)
+            return
         if isinstance(msg, LwdRangeNotify):
+            if msg.owner_epoch != self._lwd_connection_epochs.get(connection_id, 0):
+                lwd_logger.error(
+                    "[LWD][cloud] ignore old-epoch Range conn=%s seqno=%d epoch=%d",
+                    connection_id,
+                    msg.seqno,
+                    msg.owner_epoch,
+                )
+                return
             lwd_observability.count(connection_id, "UP", "RANGE_RECEIVED")
         if connection_id in self._lwd_ledger.failed_connections:
             if isinstance(msg, LwdRequestNotify):
@@ -1388,9 +1402,12 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request_ids = [item.request_id for item in items]
         prompt_lens = [
             self._lwd_ledger.prompt_lens.get(
-                request_id, self._lwd_ledger.retired_prompt_lens.get(request_id, 0)
+                item.request_id,
+                self._lwd_ledger.retired_prompt_lens.get(
+                    item.request_id, item.prompt_len
+                ),
             )
-            for request_id in request_ids
+            for item in items
         ]
         if any(prompt_len <= 0 for prompt_len in prompt_lens):
             raise RuntimeError(
@@ -2114,24 +2131,35 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         )
         self._lwd_retire_connection_requests(connection)
 
-    def _lwd_retire_connection_requests(self, connection: LwdConnectionId) -> None:
-        """Abort every request routed to one connection without deciding
-        whether the connection may come back: the permanent failed marking
-        stays with the caller (a link error retires its in-flight requests
-        but leaves the connection recoverable)."""
+    def _lwd_retire_connection_requests(
+        self, connection: LwdConnectionId, epoch: int | None = None
+    ) -> None:
+        """Abort only requests admitted to this connection and link epoch."""
         ledger = self._lwd_ledger
+        owner_epoch = self._lwd_connection_epochs.get(connection, 0) if epoch is None else epoch
+        self._lwd_cancel_connection_negotiations(connection, owner_epoch)
         request_ids = [
             request_id
             for request_id, peer in ledger.request_routes.items()
             if self._lwd_connection_of(peer) == connection
+            and ledger.request_epochs.get(request_id, 0) == owner_epoch
             and request_id not in ledger.retired_req_ids
         ]
         for request_id in request_ids:
-            self._lwd_send_error_c2e(
-                ledger.request_routes[request_id],
-                unwrap_req_id(request_id),
-                ledger.request_nonces.get(request_id, 0),
-            )
+            self._lwd_prompt_offsets.pop(request_id, None)
+            self._lwd_up_progress.pop(request_id, None)
+            try:
+                self._lwd_send_error_c2e(
+                    ledger.request_routes[request_id],
+                    unwrap_req_id(request_id),
+                    ledger.request_nonces.get(request_id, 0),
+                )
+            except Exception:
+                lwd_logger.exception(
+                    "[LWD][cloud] retirement ERROR C2E failed req=%s; "
+                    "continuing old-epoch cleanup",
+                    request_id,
+                )
             if request_id not in getattr(self.scheduler, "requests", {}):
                 # Same abort-before-ADD race as a plain abort: guard the
                 # queued ADD so it drops instead of resurrecting the request.
@@ -2169,6 +2197,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             previous = self.scheduler.lwd_recv_rows.get(request_id, 0)
             if rows > previous:
                 self.scheduler.lwd_recv_rows[request_id] = rows
+                prompt_len = ledger.prompt_lens.get(request_id, 0)
+                if rows < prompt_len:
+                    self._lwd_up_progress[request_id] = time.monotonic()
+                else:
+                    self._lwd_up_progress.pop(request_id, None)
                 touched.append((request_id, previous, rows))
         if touched:
             lwd_logger.info("[LWD][cloud] arrival high watermarks updated: %s", touched)
