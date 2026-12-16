@@ -125,12 +125,6 @@ _LWD_SWEEP_INTERVAL_S = 1.0
 # make a healthy cloud look dead.
 LWD_HELLO_SILENT_S = 10.0
 
-# A full outbound queue is retried with growing intervals (about 3 s in
-# total) before failing: by then the cloud stopped reading or is gone.
-_LWD_SEND_RETRY_STEPS = 5
-_LWD_SEND_RETRY_INTERVAL_S = 0.2
-
-
 class LwdEdgeEngineCore(LwdBaseEngineCore):
     """Edge PO engine: control plane to every cloud DP rank, cloud limits
     check and native stepping."""
@@ -209,7 +203,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # a half-constructed object. The engine only wires the monitor to
         # its consumers; it holds no liveness state of its own.
         self._lwd_heartbeat = LwdHeartbeatMonitor(
-            LWD_HELLO_SILENT_S, _LWD_SWEEP_INTERVAL_S
+            LWD_HELLO_SILENT_S, _LWD_SWEEP_INTERVAL_S, probe=self._lwd_send_ping
         )
         self._lwd_heartbeat.subscribe(
             lambda verdict: self.scheduler.lwd_update_silent_routes(
@@ -217,6 +211,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             )
         )
         self._lwd_heartbeat.subscribe(self._lwd_apply_silent_clouds)
+        self._lwd_retired_heartbeat_routes: set[LwdConnectionId] = set()
+        self._lwd_heartbeat.subscribe(self._lwd_retire_failed_routes)
         # Adopted-cloud state must exist before the control plane starts:
         # a cloud's scheduling limits can arrive mid-assembly (the startup
         # wait below is exactly that arrival), and the params handler
@@ -286,6 +282,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             len(self._lwd_clouds),
             self.batch_queue_size,
         )
+
+    def _lwd_retire_failed_routes(self, verdict: LwdHeartbeatVerdict) -> None:
+        failed = verdict.failed_routes - self._lwd_retired_heartbeat_routes
+        self._lwd_retired_heartbeat_routes = set(verdict.failed_routes)
+        for connection in failed:
+            self._lwd_reset_connection(connection, "heartbeat confirmed silent")
 
     def _lwd_apply_silent_clouds(self, verdict: LwdHeartbeatVerdict) -> None:
         """Route the cloud-grained verdict to the active probe sink.
@@ -753,6 +755,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_heartbeat.note_activity(self._lwd_connection_of(peer))
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, msg))
             return True
+        if isinstance(msg, LwdPong):
+            self._lwd_heartbeat.note_activity(self._lwd_connection_of(peer))
+            return True
+        if isinstance(msg, (LwdSeqnoDiscardRequest, LwdSeqnoDiscardResponse)):
+            connection_id = self._lwd_connection_of(peer)
+            self._lwd_heartbeat.note_activity(connection_id)
+            self.input_queue.put_nowait(
+                (EngineCoreRequestType.WAKEUP, (connection_id, msg))
+            )
+            return True
         if isinstance(msg, LwdC2eNotify):
             connection_id = self._lwd_connection_of(peer)
             # Any valid cloud frame is liveness evidence: a heartbeat queued
@@ -769,7 +781,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 len(msg.req_ids),
                 msg.hidden_num_elements,
             )
-            self.scheduler.unembed_notify_queue.append((connection_id, msg))
+            if msg.down_seqno >= 0:
+                ready = self._lwd_down_recovery.accept(
+                    connection_id, msg.down_seqno, msg
+                )
+            else:
+                ready = [msg]
+            for notify in ready:
+                self._lwd_queue_down_notify(connection_id, notify)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
             return True
         return False
@@ -824,47 +843,87 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         message: LwdEdgeToCloudMessage,
         *,
         extra: LwdExtra | None = None,
-    ) -> None:
-        """Send to one cloud DP rank, retrying a full outbound queue; raises
-        once the retries run out instead of losing the message. An
-        unregistered cloud (its ROUTER is gone; the plane already drops
-        the payloads) drops the message instead of failing the engine:
-        the restarted cloud's state is fresh, the request fails through
-        the data-plane containment path."""
+    ) -> bool:
+        """Queue one control message without waiting on a stalled cloud.
+
+        A failed RequestNotify is returned to the admission path, which
+        revokes that request before any AbortNotify could be routed. A failed
+        RangeNotify raises the existing per-batch containment exception so no
+        EMBED is registered or sent for an unannounced range. Abort and other
+        control failures are isolated to their message and never reset a link
+        or terminate the shared engine.
+        """
         cloud = self._lwd_clouds.get(dp_idx)
         if cloud is None:
-            # Elastic partial start residual: the connection's cloud is
-            # planned but not adopted yet (adoption happens when its
-            # scheduling limits arrive). The admission gate rejects such
-            # requests up front; anything that still lands here drops
-            # with a log like the unregistered path — a KeyError would
-            # kill the shared engine.
             lwd_logger.error(
-                "[edge] %s to cloud %s dropped: connection not adopted yet",
+                "[edge] %s to cloud %s failed: connection not adopted yet",
                 type(message).__name__,
                 dp_idx,
             )
-            return
+            return self._lwd_control_send_failed(dp_idx, message)
         try:
-            for attempt in range(_LWD_SEND_RETRY_STEPS):
-                if self._lwd_send(cloud, message, extra=extra):
-                    if isinstance(message, LwdRangeNotify):
-                        lwd_observability.count(dp_idx, "UP", "RANGE_SENT")
-                    return
-                time.sleep(_LWD_SEND_RETRY_INTERVAL_S * (attempt + 1))
+            sent = self._lwd_send(cloud, message, extra=extra)
         except LwdPeerNotRegisteredError:
             lwd_logger.error(
-                "[edge] %s to cloud %s %s dropped: peer unreachable",
+                "[edge] %s to cloud %s %s failed: peer unreachable",
                 type(message).__name__,
                 dp_idx,
                 cloud,
             )
-            return
-        raise RuntimeError(
-            f"[LWD] {type(message).__name__} to cloud {dp_idx} {cloud} not "
-            f"sent: outbound queue still full after {_LWD_SEND_RETRY_STEPS} "
-            "retries (cloud stalled or gone?)"
-        )
+            return self._lwd_control_send_failed(dp_idx, message)
+        except Exception:
+            # A control transport error is not a verdict on every request or
+            # peer served by this engine. Liveness/reset decisions remain with
+            # the heartbeat and data-plane recovery paths.
+            lwd_logger.exception(
+                "[edge] %s to cloud %s %s failed",
+                type(message).__name__,
+                dp_idx,
+                cloud,
+            )
+            return self._lwd_control_send_failed(dp_idx, message)
+        if not sent:
+            lwd_logger.error(
+                "[edge] %s to cloud %s %s failed: outbound queue full",
+                type(message).__name__,
+                dp_idx,
+                cloud,
+            )
+            return self._lwd_control_send_failed(dp_idx, message)
+        if isinstance(message, LwdRangeNotify):
+            now = time.monotonic()
+            ledger = self._lwd_range_metadata.setdefault(dp_idx, {})
+            ledger[message.seqno] = (now, message)
+            for item in message.items:
+                self._lwd_request_progress[item.request_id] = now
+            for seqno, (recorded, _) in tuple(ledger.items()):
+                if now - recorded > 300.0:
+                    ledger.pop(seqno, None)
+            if len(ledger) > 4096:
+                oldest = next(iter(ledger))
+                ledger.pop(oldest, None)
+                lwd_logger.error(
+                    "[LWD] Range metadata capacity exceeded conn=%s; "
+                    "evicted seqno=%d for interval recovery fallback",
+                    dp_idx,
+                    oldest,
+                )
+            lwd_observability.count(dp_idx, "UP", "RANGE_SENT")
+        return True
+
+    def _lwd_control_send_failed(
+        self, dp_idx: LwdConnectionId, message: LwdEdgeToCloudMessage
+    ) -> bool:
+        if isinstance(message, LwdRangeNotify):
+            # The scheduler has already advanced the requests' token offsets.
+            # Unwind through step_with_batch_queue before it registers an
+            # EMBED batch for a range the cloud never received.
+            raise LwdTransferFailedError(
+                dp_idx,
+                [message.seqno],
+                [item.request_id for item in message.items],
+            )
+        return False
 
     # ------------------------------------------------------------------ #
     # Engine interface overrides                                         #
@@ -919,7 +978,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self,
         request: Request,
         preferred: LwdConnectionId | None = None,
-    ) -> None:
+    ) -> bool:
         gate_reason = self._lwd_gate_reason(request)
         if gate_reason is not None:
             # Availability gate, defense in depth (the primary check is the
@@ -938,7 +997,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 gate_reason,
             )
             self.aborts_queue.put_nowait([request.request_id])
-            return
+            # The caller still owns the native enqueue/abort handshake for a
+            # gate rejection. False is reserved for RequestNotify failure.
+            return True
         try:
             dp_idx = self.scheduler.lwd_admit_request(request, preferred)
             # The one line that answers "which cloud did this request go to":
@@ -992,6 +1053,21 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):
             return
+        if request_type == EngineCoreRequestType.WAKEUP and isinstance(request, tuple):
+            if len(request) == 6 and request[1] == "discard_seqnos":
+                self._lwd_discard_seqnos(
+                    request[0], request[2], request[3], request[4], request[5]
+                )
+                return
+            if len(request) == 3 and request[1] == "retire_connection":
+                self._lwd_retire_connection(request[0], request[2])
+                return
+            if len(request) == 2 and isinstance(request[1], LwdSeqnoDiscardResponse):
+                self._lwd_handle_seqno_response(request[0], request[1])
+                return
+            if len(request) == 2 and isinstance(request[1], LwdSeqnoDiscardRequest):
+                self._lwd_handle_seqno_query(request[0], request[1])
+                return
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(
             request, LwdRefillNotify
         ):
@@ -1227,7 +1303,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             len(request_ids),
         )
         if request_ids:
+            requests = [
+                self.scheduler.requests[rid]
+                for rid in request_ids
+                if rid in self.scheduler.requests
+            ]
             self.abort_requests(request_ids)
+            for request in requests:
+                self._send_abort_outputs_to_client(
+                    [request.request_id], request.client_index
+                )
         # Empty outputs: the batch produced nothing, but the engine keeps
         # stepping. Matches the step_with_batch_queue return contract.
         return {}, False

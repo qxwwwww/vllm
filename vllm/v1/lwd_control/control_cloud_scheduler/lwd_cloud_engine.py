@@ -83,23 +83,32 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdEdgeToCloudMessage,
     LwdExtra,
     LwdMessage,
+    LwdPing,
+    LwdPong,
     LwdPrefixReadyNotify,
+    LwdRangeItem,
     LwdRangeNotify,
     LwdRefillNotify,
     LwdRequestNotify,
+    LwdSeqnoDiscardItem,
+    LwdSeqnoDiscardRequest,
+    LwdSeqnoDiscardResponse,
     lwd_decode_edge_to_cloud,
     lwd_decode_reasoning_parser_kwargs,
     lwd_decode_structured_outputs,
+    lwd_encode_message,
+)
+from vllm.v1.lwd_control.lwd_comm.lwd_seqno_recovery import (
+    LWD_MAX_CONTROL_GAP,
+    LwdSeqnoRecovery,
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
-# Sleep between retries of a full outbound queue: step metadata must not be
-# lost, the edge posts its receive of the exact size from it.
-_LWD_SEND_RETRY_SLEEP_S = 0.05
 # Debug-level cloud concurrency snapshot interval.
 _LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
+_LWD_USAGE_ALERT_POLL_S = 1.0
 # Seconds between one cloud DP's liveness heartbeats to its edges. This
 # cadence and the edge's silent threshold (LWD_HELLO_SILENT_S in
 # lwd_edge_engine) are the two halves of ONE liveness contract — the
@@ -328,9 +337,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 daemon=True,
             ).start()
         self._lwd_cloud_conc_last_log = 0.0
-        self._lwd_engine_index = int(
-            self.vllm_config.parallel_config.data_parallel_index
-        )
         sched_config = self.vllm_config.scheduler_config
         # Scheduling limits are checked by the edge. The coordinator address
         # lets the edge
@@ -607,6 +613,84 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 "prefix_nonce": getattr(request, "lwd_prefix_nonce", 0),
             }
         )
+
+    def _lwd_start_negotiation_waiter(
+        self, request_id: str, prefix_nonce: int
+    ) -> None:
+        self._lwd_cancel_negotiation_waiter(request_id)
+        peer = self._lwd_ledger.request_routes[request_id]
+        connection = self._lwd_connection_of(peer)
+        owner_epoch = self._lwd_connection_epochs.get(connection, 0)
+
+        def expire() -> None:
+            self.input_queue.put_nowait(
+                (
+                    EngineCoreRequestType.WAKEUP,
+                    (
+                        request_id,
+                        "prefix_negotiation_timeout",
+                        prefix_nonce,
+                        owner_epoch,
+                    ),
+                )
+            )
+
+        timer = threading.Timer(self._lwd_negotiation_timeout_s, expire)
+        timer.daemon = True
+        self._lwd_negotiation_waiters[request_id] = _LwdNegotiationWaiter(
+            prefix_nonce, connection, owner_epoch, timer
+        )
+        timer.start()
+
+    def _lwd_cancel_negotiation_waiter(
+        self, request_id: str, prefix_nonce: int | None = None
+    ) -> None:
+        waiter = self._lwd_negotiation_waiters.get(request_id)
+        if waiter is None or (
+            prefix_nonce is not None and waiter.prefix_nonce != prefix_nonce
+        ):
+            return
+        self._lwd_negotiation_waiters.pop(request_id, None)
+        waiter.timer.cancel()
+
+    def _lwd_cancel_connection_negotiations(
+        self, connection: LwdConnectionId, owner_epoch: int | None = None
+    ) -> None:
+        for request_id, waiter in tuple(self._lwd_negotiation_waiters.items()):
+            if waiter.connection == connection and (
+                owner_epoch is None or waiter.owner_epoch == owner_epoch
+            ):
+                self._lwd_cancel_negotiation_waiter(request_id)
+
+    def _lwd_handle_negotiation_timeout(
+        self, request_id: str, prefix_nonce: int, owner_epoch: int
+    ) -> None:
+        waiter = self._lwd_negotiation_waiters.get(request_id)
+        if (
+            waiter is None
+            or waiter.prefix_nonce != prefix_nonce
+            or waiter.owner_epoch != owner_epoch
+        ):
+            return
+        self._lwd_negotiation_waiters.pop(request_id, None)
+        ledger = self._lwd_ledger
+        if ledger.request_nonces.get(request_id) != prefix_nonce or (
+            request_id in ledger.retired_req_ids
+            and ledger.retired_nonces.get(request_id) == prefix_nonce
+        ):
+            return
+        peer = ledger.request_routes.get(request_id)
+        lwd_logger.error(
+            "[LWD][prefix] negotiation timeout req=%s nonce=%d epoch=%d",
+            request_id,
+            prefix_nonce,
+            owner_epoch,
+        )
+        self._lwd_handle_abort_notify(LwdAbortNotify(request_id, prefix_nonce))
+        if peer is not None:
+            self._lwd_send_error_c2e(
+                peer, unwrap_req_id(request_id), prefix_nonce
+            )
 
     def add_request(self, request: Request, request_wave: int = 0) -> None:
         nonce = getattr(request, "lwd_prefix_nonce", 0)
