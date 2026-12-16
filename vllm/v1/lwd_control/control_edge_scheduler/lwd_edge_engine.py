@@ -1433,6 +1433,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             if metadata.image_placeholder_spans or mrope_positions
             else None
         )
+        request.lwd_link_epoch = self._lwd_connection_epochs.get(dp_idx, 0)
         notify = LwdRequestNotify(
             request_id=request.request_id,
             num_prompt_tokens=request.num_prompt_tokens,
@@ -1461,7 +1462,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             reasoning_parser_kwargs=reasoning_parser_kwargs,
             **values,
         )
-        self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
+        return self._lwd_send_to_cloud(dp_idx, notify, extra=extra)
 
     def _lwd_finish_request(self, request: Request) -> None:
+        self._lwd_request_progress.pop(request.request_id, None)
         self._lwd_probe_chains.pop(request.request_id, None)

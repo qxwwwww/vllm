@@ -2205,34 +2205,83 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_log_cloud_concurrency()
         if self.scheduler.pending_c2e:
             finished_ids: list[str] = []
-            for notify in self.scheduler.pending_c2e:
-                if not notify.req_ids:
-                    continue
-                peers = {
-                    self._lwd_ledger.request_routes.get(request_id)
-                    or self._lwd_ledger.retired_routes.get(request_id)
-                    for request_id in notify.req_ids
-                }
-                if len(peers) != 1 or None in peers:
-                    raise RuntimeError(
-                        "[LWD] one C2E batch must have exactly one known source edge"
-                    )
-                peer = next(iter(peers))
-                assert peer is not None
-                restored = msgspec.structs.replace(
-                    notify,
-                    req_ids=[
-                        unwrap_req_id(request_id) for request_id in notify.req_ids
-                    ],
-                )
-                self._lwd_send_until_queued(peer, restored)
-                # Finished routes stay pinned until every pending C2E has
-                # flushed; later zero-accepted/retirement notices are legal.
-                for index, request_id in enumerate(notify.req_ids):
-                    if notify.finish_reasons and notify.finish_reasons[index] != -1:
-                        finished_ids.append(request_id)
-            self.scheduler.pending_c2e.clear()
-            for request_id in finished_ids:
+            contained_ids: list[str] = []
+            try:
+                for notify in self.scheduler.pending_c2e:
+                    peer: LwdPeer | None = None
+                    try:
+                        if not notify.req_ids:
+                            continue
+                        peers = {
+                            self._lwd_ledger.request_routes.get(request_id)
+                            or self._lwd_ledger.retired_routes.get(request_id)
+                            for request_id in notify.req_ids
+                        }
+                        if len(peers) != 1 or None in peers:
+                            raise RuntimeError("C2E requests have no single known source")
+                        peer = next(iter(peers))
+                        restored = msgspec.structs.replace(
+                            notify,
+                            req_ids=[
+                                unwrap_req_id(request_id) for request_id in notify.req_ids
+                            ],
+                        )
+                        if notify.down_seqno >= 0:
+                            connection = self._lwd_connection_of(peer)
+                            ledger = self._lwd_down_metadata.setdefault(connection, {})
+                            ledger[notify.down_seqno] = restored
+                            times = self._lwd_down_metadata_times.setdefault(
+                                connection, {}
+                            )
+                            times[notify.down_seqno] = time.monotonic()
+                            for old_seqno, recorded in tuple(times.items()):
+                                if time.monotonic() - recorded > 300.0:
+                                    times.pop(old_seqno, None)
+                                    ledger.pop(old_seqno, None)
+                            if len(ledger) > 4096:
+                                oldest = next(iter(ledger))
+                                ledger.pop(oldest, None)
+                                times.pop(oldest, None)
+                                lwd_logger.error(
+                                    "[LWD][cloud] C2E metadata capacity exceeded "
+                                    "conn=%s; evicted seqno=%d for interval fallback",
+                                    connection,
+                                    oldest,
+                                )
+                        drop_notify = False
+                        for key in tuple(self._lwd_deferred_down_errors):
+                            if key[0] != connection or key[1] != notify.down_seqno:
+                                continue
+                            self._lwd_deferred_down_errors.pop(key, None)
+                            if key[2] != self._lwd_connection_epochs.get(connection, 0):
+                                continue
+                            ledger.pop(notify.down_seqno, None)
+                            times.pop(notify.down_seqno, None)
+                            self._lwd_abort_down_notify(peer, restored, key[2])
+                            contained_ids.extend(notify.req_ids)
+                            drop_notify = True
+                        if drop_notify:
+                            continue
+                        if not self._lwd_send_until_queued(peer, restored):
+                            raise RuntimeError("C2E outbound queue unavailable")
+                        # Finished routes stay pinned until every pending C2E has
+                        # flushed; later zero-accepted/retirement notices are legal.
+                        for index, request_id in enumerate(notify.req_ids):
+                            if (
+                                notify.finish_reasons
+                                and notify.finish_reasons[index] != -1
+                            ):
+                                finished_ids.append(request_id)
+                    except Exception:
+                        lwd_logger.exception(
+                            "[LWD][cloud] containing C2E seqno=%d at request scope",
+                            notify.down_seqno,
+                        )
+                        self._lwd_abort_c2e_safely(peer, notify)
+                        contained_ids.extend(notify.req_ids)
+            finally:
+                self.scheduler.pending_c2e.clear()
+            for request_id in finished_ids + contained_ids:
                 self._lwd_ledger.clear_retired(request_id)
         super().post_step(model_executed)
 
