@@ -386,9 +386,18 @@ class LwdEdgePrefixClient:
                     continue
                 if chunk.get("usage") is not None:
                     usage = chunk["usage"]
-            if usage is None and session is not None and route is not None:
+            if (
+                usage is None
+                and not unavailable
+                and session is not None
+                and route is not None
+            ):
                 usage = await self._recover_usage(
-                    session, request_id, route, usage_timeout_s
+                    session,
+                    request_id,
+                    route,
+                    usage_timeout_s,
+                    retry_pending=False,
                 )
             if usage is None:
                 if unavailable:
@@ -423,7 +432,7 @@ class LwdEdgePrefixClient:
                 request_id,
                 exc_info=True,
             )
-            if session is not None and route is not None:
+            if not unavailable and session is not None and route is not None:
                 recovered = await self._recover_usage(
                     session, request_id, route, usage_timeout_s
                 )
@@ -448,6 +457,8 @@ class LwdEdgePrefixClient:
         request_id: str,
         route: tuple[int, int, int, int],
         timeout_s: float,
+        *,
+        retry_pending: bool = True,
     ) -> dict[str, Any] | None:
         """Query only the original DP; ACK remains the billing sink's duty."""
         edge_id, cloud_id, dp_idx, prefix_nonce = route
@@ -476,7 +487,9 @@ class LwdEdgePrefixClient:
                         response.json(), min(self._probe_timeout, remaining)
                     )
                     status = result.get("status")
-                    if status == "not_found":
+                    if status == "not_found" or (
+                        status == "pending" and not retry_pending
+                    ):
                         return None
                     if result.get("record_state") == "evicted":
                         logger.error(

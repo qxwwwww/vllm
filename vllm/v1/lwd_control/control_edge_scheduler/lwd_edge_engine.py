@@ -217,6 +217,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 host_plane.control_query_timeout_s if host_plane is not None else 2.0
             ),
         )
+        self.scheduler.lwd_on_tokens = self._lwd_note_down_progress
         self.scheduler.lwd_on_finish = self._lwd_finish_request
         self.scheduler.lwd_has_pending = lambda: (
             self._lwd_probe_manager.pending
@@ -801,19 +802,28 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                         "[LWD] failed to schedule recovery reset conn=%s", connection
                     )
 
+    def _lwd_note_down_progress(self, request: Request) -> None:
+        self._lwd_request_progress[request.request_id] = _LwdEdgeRequestProgress(
+            time.monotonic(), down_started=True
+        )
+
     def _lwd_queue_down_notify(
         self, connection: LwdConnectionId, notify: LwdC2eNotify
     ) -> None:
         now = time.monotonic()
         for index, request_id in enumerate(notify.req_ids):
             request = self.scheduler.requests.get(request_id)
-            nonce = (
-                notify.prefix_nonces[index] if index < len(notify.prefix_nonces) else 0
+            if request is None:
+                continue
+            if notify.prefix_nonces:
+                if index >= len(notify.prefix_nonces):
+                    continue
+                nonce = notify.prefix_nonces[index]
+                if getattr(request, "lwd_prefix_nonce", 0) != nonce:
+                    continue
+            self._lwd_request_progress[request_id] = _LwdEdgeRequestProgress(
+                now, down_started=True
             )
-            if request is not None and getattr(request, "lwd_prefix_nonce", 0) == nonce:
-                self._lwd_request_progress[request_id] = _LwdEdgeRequestProgress(
-                    now, down_started=True
-                )
         self.scheduler.unembed_notify_queue.append((connection, notify))
 
     def _lwd_abort_with_outputs(self, requests: list[Any]) -> None:
