@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Any
 
 from vllm.config.lwd import LwdConnectionId
@@ -19,16 +20,21 @@ _LWD_DISCARD_RETRY_BASE_S = 0.5
 _LWD_DISCARD_RETRY_MAX_S = 4.0
 
 
+class _LwdRecoveryPhase(Enum):
+    GAP_WAIT = auto()
+    QUERYING = auto()
+    DISCARD_RETRY = auto()
+
+
 @dataclass
 class _LwdControlStream:
     epoch: int = 0
     next_seqno: int = 0
     pending: dict[int, Any] = field(default_factory=dict)
-    discarded: set[int] = field(default_factory=set)
     query_start: int | None = None
     query_end: int | None = None
     deadline: float | None = None
-    querying: bool = False
+    phase: _LwdRecoveryPhase = _LwdRecoveryPhase.GAP_WAIT
     discard_failures: int = 0
 
 
@@ -86,7 +92,7 @@ class LwdSeqnoRecovery:
         reset_reason: str | None = None
         with self._cond:
             stream = self._streams.setdefault(connection, _LwdControlStream())
-            if seqno < stream.next_seqno or seqno in stream.discarded:
+            if seqno < stream.next_seqno:
                 return ready
             if seqno > stream.next_seqno:
                 if seqno - stream.next_seqno > LWD_MAX_CONTROL_GAP:
@@ -99,9 +105,9 @@ class LwdSeqnoRecovery:
                         stream.query_start = stream.next_seqno
                         stream.query_end = seqno
                         stream.deadline = time.monotonic() + self._gap_timeout_s
-                        stream.querying = False
+                        stream.phase = _LwdRecoveryPhase.GAP_WAIT
                         self._cond.notify_all()
-                    elif not stream.querying:
+                    elif stream.phase is _LwdRecoveryPhase.GAP_WAIT:
                         stream.query_end = min(stream.pending)
             else:
                 ready = [payload]
@@ -123,7 +129,7 @@ class LwdSeqnoRecovery:
             return bool(
                 stream is not None
                 and stream.epoch == epoch
-                and stream.querying
+                and stream.phase is _LwdRecoveryPhase.QUERYING
                 and stream.query_start == start
                 and stream.query_end == end
                 and stream.next_seqno == start
@@ -151,7 +157,6 @@ class LwdSeqnoRecovery:
                     seqno = stream.next_seqno
                     pending = stream.pending.pop(seqno, None)
                     if pending is None:
-                        stream.discarded.add(seqno)
                         result.discarded.append(seqno)
                     else:
                         result.ready.append(pending)
@@ -178,18 +183,17 @@ class LwdSeqnoRecovery:
             stream.epoch += 1
             stream.next_seqno = 0
             stream.pending.clear()
-            stream.discarded.clear()
             stream.query_start = None
             stream.query_end = None
             stream.deadline = None
-            stream.querying = False
+            stream.phase = _LwdRecoveryPhase.GAP_WAIT
             stream.discard_failures = 0
 
     def _rearm_locked(self, stream: _LwdControlStream) -> None:
         stream.query_start = None
         stream.query_end = None
         stream.deadline = None
-        stream.querying = False
+        stream.phase = _LwdRecoveryPhase.GAP_WAIT
         stream.discard_failures = 0
         if stream.pending:
             stream.query_start = stream.next_seqno
@@ -235,7 +239,7 @@ class LwdSeqnoRecovery:
                             * 2 ** (stream.discard_failures - 1),
                             _LWD_DISCARD_RETRY_MAX_S,
                         )
-                        stream.querying = False
+                        stream.phase = _LwdRecoveryPhase.DISCARD_RETRY
                         stream.deadline = time.monotonic() + retry_s
                         self._cond.notify_all()
             if should_reset:
@@ -252,7 +256,7 @@ class LwdSeqnoRecovery:
                 and stream.query_end == end
             ):
                 # The engine owns the next transition once it accepts the command.
-                stream.querying = False
+                stream.phase = _LwdRecoveryPhase.DISCARD_RETRY
                 stream.deadline = None
 
     def _watchdog(self) -> None:
@@ -275,9 +279,9 @@ class LwdSeqnoRecovery:
                     if stream.deadline > now:
                         continue
                     start, end = stream.query_start, stream.query_end
-                    if stream.querying:
+                    if stream.phase is _LwdRecoveryPhase.QUERYING:
                         stream.deadline = None
-                        stream.querying = False
+                        stream.phase = _LwdRecoveryPhase.DISCARD_RETRY
                         actions.append(
                             (
                                 connection,
@@ -288,7 +292,19 @@ class LwdSeqnoRecovery:
                             )
                         )
                         continue
-                    stream.querying = True
+                    if stream.phase is _LwdRecoveryPhase.DISCARD_RETRY:
+                        stream.deadline = None
+                        actions.append(
+                            (
+                                connection,
+                                stream.epoch,
+                                start,
+                                end,
+                                "discard scheduling retry",
+                            )
+                        )
+                        continue
+                    stream.phase = _LwdRecoveryPhase.QUERYING
                     stream.deadline = now + self._query_timeout_s
                     actions.append((connection, stream.epoch, start, end, None))
                 if not actions:
@@ -296,13 +312,14 @@ class LwdSeqnoRecovery:
             for connection, epoch, start, end, failure in actions:
                 if failure is not None:
                     lwd_logger.error(
-                        "[LWD] %s metadata query timeout conn=%s epoch=%d "
-                        "range=[%d,%d); forcing local discard",
+                        "[LWD] %s forcing local discard conn=%s epoch=%d "
+                        "range=[%d,%d) reason=%s",
                         self._channel,
                         connection,
                         epoch,
                         start,
                         end,
+                        failure,
                     )
                     self._force_discard(connection, epoch, start, end, failure)
                     continue

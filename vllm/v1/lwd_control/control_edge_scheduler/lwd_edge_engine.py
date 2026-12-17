@@ -171,7 +171,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_range_metadata: dict[
             LwdConnectionId, dict[int, tuple[float, LwdRangeNotify]]
         ] = {}
-        self._lwd_discarded_ranges: dict[LwdConnectionId, set[int]] = {}
         self._lwd_request_progress: dict[str, float] = {}
         self._lwd_last_progress_sweep = 0.0
         host_plane = self.lwd_config.topology.deployment.data_plane_host
@@ -619,13 +618,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             or query.end_seqno - query.start_seqno > LWD_MAX_CONTROL_GAP
         ):
             return
-        discarded = self._lwd_discarded_ranges.setdefault(connection, set())
         items: list[LwdSeqnoDiscardItem] = []
         for seqno in range(query.start_seqno, query.end_seqno):
             entry = self._lwd_range_metadata.get(connection, {}).get(seqno)
-            state = "discarded" if seqno in discarded else "metadata"
-            if state == "metadata" and entry is None:
-                state = "not_found"
+            state = "metadata" if entry is not None else "not_found"
             notify = entry[1] if entry is not None else None
             items.append(
                 LwdSeqnoDiscardItem(
@@ -634,7 +630,6 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     range_items=list(notify.items) if notify is not None else [],
                 )
             )
-            discarded.add(seqno)
         response = LwdSeqnoDiscardResponse(
             channel=query.channel,
             start_seqno=query.start_seqno,

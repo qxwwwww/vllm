@@ -111,6 +111,7 @@ _LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
 _LWD_USAGE_ALERT_POLL_S = 1.0
 _LWD_REQUEST_EXECUTION_TIMEOUT_S = 600.0
 _LWD_REQUEST_EXECUTION_PER_TOKEN_S = 1.0
+_LWD_DOWN_DISCARD_HISTORY_CAP = 256
 # Seconds between one cloud DP's liveness heartbeats to its edges. This
 # cadence and the edge's silent threshold (LWD_HELLO_SILENT_S in
 # lwd_edge_engine) are the two halves of ONE liveness contract — the
@@ -370,7 +371,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             LwdConnectionId, dict[int, LwdC2eNotify]
         ] = {}
         self._lwd_down_metadata_times: dict[LwdConnectionId, dict[int, float]] = {}
-        self._lwd_discarded_seqnos: dict[LwdConnectionId, set[int]] = {}
+        self._lwd_discarded_seqnos: dict[LwdConnectionId, dict[int, None]] = {}
         self._lwd_deferred_down_errors: dict[
             tuple[LwdConnectionId, int, int], str
         ] = {}
@@ -1013,7 +1014,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             or query.end_seqno - query.start_seqno > LWD_MAX_CONTROL_GAP
         ):
             return
-        discarded = self._lwd_discarded_seqnos.setdefault(connection, set())
+        discarded = self._lwd_discarded_seqnos.get(connection, {})
         items: list[LwdSeqnoDiscardItem] = []
         for seqno in range(query.start_seqno, query.end_seqno):
             state = "discarded" if seqno in discarded else "metadata"
@@ -1033,7 +1034,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     ),
                 )
             )
-            discarded.add(seqno)
         response = LwdSeqnoDiscardResponse(
             channel=query.channel,
             start_seqno=query.start_seqno,
@@ -2132,7 +2132,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 )
             self._lwd_ledger.complete_seqno(connection, seqno)
         else:
-            self._lwd_discarded_seqnos.setdefault(connection, set()).add(seqno)
+            discarded = self._lwd_discarded_seqnos.setdefault(connection, {})
+            discarded[seqno] = None
+            while len(discarded) > _LWD_DOWN_DISCARD_HISTORY_CAP:
+                discarded.pop(next(iter(discarded)))
             pending = next(
                 (
                     item
