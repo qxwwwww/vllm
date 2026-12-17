@@ -21,6 +21,7 @@ class LwdHeartbeatVerdict:
     silent_routes: frozenset[LwdConnectionId]
     silent_clouds: frozenset[int]
     failed_routes: frozenset[LwdConnectionId] = frozenset()
+    generation: int = 0
 
 
 class LwdHeartbeatMonitor:
@@ -52,6 +53,7 @@ class LwdHeartbeatMonitor:
         self._recovery_first: dict[LwdConnectionId, float] = {}
         self._recovery_count: dict[LwdConnectionId, int] = {}
         self._subscribers: list[Callable[[LwdHeartbeatVerdict], None]] = []
+        self._generation = 0
         self._stopped = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="lwd-edge-heartbeat", daemon=True
@@ -71,10 +73,12 @@ class LwdHeartbeatMonitor:
 
     def _emit(self) -> None:
         with self._lock:
+            self._generation += 1
             verdict = LwdHeartbeatVerdict(
                 silent_routes=frozenset(self._blocked_locked()),
                 silent_clouds=self._silent_clouds_locked(),
                 failed_routes=frozenset(self._silent),
+                generation=self._generation,
             )
             subscribers = tuple(self._subscribers)
         for callback in subscribers:

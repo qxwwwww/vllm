@@ -14,6 +14,9 @@ from vllm.config.lwd import LwdConnectionId
 from vllm.lwd_logger import lwd_logger
 
 LWD_MAX_CONTROL_GAP = 256
+_LWD_MAX_DISCARD_FAILURES = 5
+_LWD_DISCARD_RETRY_BASE_S = 0.5
+_LWD_DISCARD_RETRY_MAX_S = 4.0
 
 
 @dataclass
@@ -26,6 +29,7 @@ class _LwdControlStream:
     query_end: int | None = None
     deadline: float | None = None
     querying: bool = False
+    discard_failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,34 +82,37 @@ class LwdSeqnoRecovery:
         self, connection: LwdConnectionId, seqno: int, payload: Any
     ) -> list[Any]:
         """Return controls now safe to schedule; never execute a future batch."""
+        ready: list[Any] = []
+        reset_reason: str | None = None
         with self._cond:
             stream = self._streams.setdefault(connection, _LwdControlStream())
             if seqno < stream.next_seqno or seqno in stream.discarded:
-                return []
+                return ready
             if seqno > stream.next_seqno:
                 if seqno - stream.next_seqno > LWD_MAX_CONTROL_GAP:
-                    self._reset_async(connection, "control gap limit exceeded")
-                    return []
-                stream.pending.setdefault(seqno, payload)
-                if len(stream.pending) > self._max_pending:
-                    self._reset_async(connection, "pending control limit exceeded")
-                    return []
-                if stream.query_start is None:
-                    stream.query_start = stream.next_seqno
-                    stream.query_end = seqno
-                    stream.deadline = time.monotonic() + self._gap_timeout_s
-                    stream.querying = False
-                    self._cond.notify_all()
-                elif not stream.querying:
-                    stream.query_end = min(stream.pending)
-                return []
-            ready = [payload]
-            stream.next_seqno += 1
-            while stream.next_seqno in stream.pending:
-                ready.append(stream.pending.pop(stream.next_seqno))
+                    reset_reason = "control gap limit exceeded"
+                else:
+                    stream.pending.setdefault(seqno, payload)
+                    if len(stream.pending) > self._max_pending:
+                        reset_reason = "pending control limit exceeded"
+                    elif stream.query_start is None:
+                        stream.query_start = stream.next_seqno
+                        stream.query_end = seqno
+                        stream.deadline = time.monotonic() + self._gap_timeout_s
+                        stream.querying = False
+                        self._cond.notify_all()
+                    elif not stream.querying:
+                        stream.query_end = min(stream.pending)
+            else:
+                ready = [payload]
                 stream.next_seqno += 1
-            self._rearm_locked(stream)
-            return ready
+                while stream.next_seqno in stream.pending:
+                    ready.append(stream.pending.pop(stream.next_seqno))
+                    stream.next_seqno += 1
+                self._rearm_locked(stream)
+        if reset_reason is not None:
+            self._reset_async(connection, reset_reason)
+        return ready
 
     def valid_response(
         self, connection: LwdConnectionId, epoch: int, start: int, end: int
@@ -126,6 +133,8 @@ class LwdSeqnoRecovery:
         self, connection: LwdConnectionId, start: int, end: int, epoch: int
     ) -> LwdDiscardResult:
         """Commit every still-missing seqno in [start, end) atomically."""
+        result = LwdDiscardResult()
+        reset_reason: str | None = None
         with self._cond:
             stream = self._streams.get(connection)
             if (
@@ -134,26 +143,26 @@ class LwdSeqnoRecovery:
                 or start != stream.next_seqno
                 or end <= start
             ):
-                return LwdDiscardResult()
+                return result
             if end - start > LWD_MAX_CONTROL_GAP:
-                self._reset_async(connection, "discard interval limit exceeded")
-                return LwdDiscardResult()
-            discarded: list[int] = []
-            ready: list[Any] = []
-            while stream.next_seqno < end:
-                seqno = stream.next_seqno
-                pending = stream.pending.pop(seqno, None)
-                if pending is None:
-                    stream.discarded.add(seqno)
-                    discarded.append(seqno)
-                else:
-                    ready.append(pending)
-                stream.next_seqno += 1
-            while stream.next_seqno in stream.pending:
-                ready.append(stream.pending.pop(stream.next_seqno))
-                stream.next_seqno += 1
-            self._rearm_locked(stream)
-            return LwdDiscardResult(discarded, ready)
+                reset_reason = "discard interval limit exceeded"
+            else:
+                while stream.next_seqno < end:
+                    seqno = stream.next_seqno
+                    pending = stream.pending.pop(seqno, None)
+                    if pending is None:
+                        stream.discarded.add(seqno)
+                        result.discarded.append(seqno)
+                    else:
+                        result.ready.append(pending)
+                    stream.next_seqno += 1
+                while stream.next_seqno in stream.pending:
+                    result.ready.append(stream.pending.pop(stream.next_seqno))
+                    stream.next_seqno += 1
+                self._rearm_locked(stream)
+        if reset_reason is not None:
+            self._reset_async(connection, reset_reason)
+        return result
 
     def next_expected(self, connection: LwdConnectionId) -> int:
         with self._cond:
@@ -174,12 +183,14 @@ class LwdSeqnoRecovery:
             stream.query_end = None
             stream.deadline = None
             stream.querying = False
+            stream.discard_failures = 0
 
     def _rearm_locked(self, stream: _LwdControlStream) -> None:
         stream.query_start = None
         stream.query_end = None
         stream.deadline = None
         stream.querying = False
+        stream.discard_failures = 0
         if stream.pending:
             stream.query_start = stream.next_seqno
             stream.query_end = min(stream.pending)
@@ -206,6 +217,43 @@ class LwdSeqnoRecovery:
             lwd_logger.exception(
                 "[LWD] %s forced discard scheduling failed", self._channel
             )
+            should_reset = False
+            with self._cond:
+                stream = self._streams.get(connection)
+                if (
+                    stream is not None
+                    and stream.epoch == epoch
+                    and stream.query_start == start
+                    and stream.query_end == end
+                ):
+                    stream.discard_failures += 1
+                    if stream.discard_failures >= _LWD_MAX_DISCARD_FAILURES:
+                        should_reset = True
+                    else:
+                        retry_s = min(
+                            _LWD_DISCARD_RETRY_BASE_S
+                            * 2 ** (stream.discard_failures - 1),
+                            _LWD_DISCARD_RETRY_MAX_S,
+                        )
+                        stream.querying = False
+                        stream.deadline = time.monotonic() + retry_s
+                        self._cond.notify_all()
+            if should_reset:
+                self._reset_async(
+                    connection, "forced discard scheduling repeatedly failed"
+                )
+            return
+        with self._cond:
+            stream = self._streams.get(connection)
+            if (
+                stream is not None
+                and stream.epoch == epoch
+                and stream.query_start == start
+                and stream.query_end == end
+            ):
+                # The engine owns the next transition once it accepts the command.
+                stream.querying = False
+                stream.deadline = None
 
     def _watchdog(self) -> None:
         while not self._stopped:

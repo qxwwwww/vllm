@@ -38,6 +38,7 @@ import threading
 import time
 from typing import Any, Protocol
 
+from vllm.distributed.lwd.lwd_types import LwdLinkError
 from vllm.logger import init_logger
 from vllm.v1.lwd_comm.data_comm import ucx_shm as _shm
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxChannel, LwdUcxConfig
@@ -392,6 +393,7 @@ class LwdUcxDaemonPort:
         self, cfg: LwdUcxConfig, *, serve: bool, host: str, port: int, ctl_sock: str
     ) -> None:
         self._stopped = False
+        self._link_error: LwdLinkError | None = None
         self._ready = threading.Event()
         self._staging_cond = threading.Condition()
         self._free_staging: list[int] = []
@@ -501,16 +503,24 @@ class LwdUcxDaemonPort:
     # ------------------------------------------------------------------ #
     # protocol methods (LwdUcxTransportPort)                             #
     # ------------------------------------------------------------------ #
+    def _check_open(self) -> None:
+        if self._link_error is not None:
+            raise self._link_error
+        if self._stopped:
+            raise RuntimeError("daemon port closed")
+
     def acquire_staging(self) -> Any:
         while True:
             with self._staging_cond:
+                if self._link_error is not None:
+                    raise self._link_error
+                if self._stopped:
+                    raise RuntimeError("staging wait aborted (shutdown)")
                 if self._free_staging:
                     idx = self._free_staging.pop()
                     block = _ShmStaging(self._require_seg(), idx, self)
                     self._leased_staging[idx] = block
                     return block
-                if self._stopped:
-                    raise RuntimeError("staging wait aborted (shutdown)")
                 self._staging_cond.wait(timeout=0.05)
 
     def release_staging(self, blk: _ShmStaging) -> None:
@@ -532,16 +542,16 @@ class LwdUcxDaemonPort:
         cb: Any = None,
         epoch: int | None = None,
     ) -> _PortOp:
-        if self._stopped:
-            raise RuntimeError("daemon port closed")
+        self._check_open()
         idx = self._staging_index_of(addr)
         op = _PortOp(tag, cb=cb)
         with self._staging_cond:
+            self._check_open()
             op._staging = self._leased_staging[idx]
-        op_id = self._next_op_id
-        op.op_id = op_id
-        self._next_op_id += 1
-        self._ops[op_id] = op
+            op_id = self._next_op_id
+            op.op_id = op_id
+            self._next_op_id += 1
+            self._ops[op_id] = op
         try:
             self._cmd(
                 _shm.CMD_SEND,
@@ -557,13 +567,14 @@ class LwdUcxDaemonPort:
         return op
 
     def recv(self, tag: int, *, cb: Any = None) -> _PortOp:
-        if self._stopped:
-            raise RuntimeError("daemon port closed")
+        self._check_open()
         op = _PortOp(tag, cb=cb)
-        op_id = self._next_op_id
-        op.op_id = op_id
-        self._next_op_id += 1
-        self._ops[op_id] = op
+        with self._staging_cond:
+            self._check_open()
+            op_id = self._next_op_id
+            op.op_id = op_id
+            self._next_op_id += 1
+            self._ops[op_id] = op
         # A full cmd ring makes a pre-post merely deferrable (retry once the
         # daemon drains) -- bounded backoff instead of pushing the transient
         # ring-full up to the caller's ordering layer
@@ -625,7 +636,7 @@ class LwdUcxDaemonPort:
     def close(self, timeout: float = 2.0) -> None:
         if self._stopped:
             return
-        self._stopped = True
+        self._shutdown(RuntimeError("daemon port closed"))
         with contextlib.suppress(Exception):
             self._cmd(_shm.CMD_CLOSE)
         if self._disp.is_alive():
@@ -646,6 +657,37 @@ class LwdUcxDaemonPort:
     # ------------------------------------------------------------------ #
     # internals                                                          #
     # ------------------------------------------------------------------ #
+    def _shutdown(self, error: BaseException) -> None:
+        """Settle all local waiters before stopping the dispatcher.
+
+        User callbacks and lease release run outside the condition lock:
+        callbacks may call back into this port (including close/acquire).
+        """
+        link_error = error if isinstance(error, LwdLinkError) else None
+        with self._staging_cond:
+            if self._stopped:
+                return
+            self._stopped = True
+            if link_error is not None:
+                self._link_error = link_error
+            pending = list(self._ops.values())
+            self._ops.clear()
+            self._pending_recycle.clear()
+            self._rel_retry.clear()
+            self._ready.clear()
+            self._staging_cond.notify_all()
+
+        if link_error is not None:
+            lwd_observability.request_snapshot(f"UCX_DAEMON_FAILURE {link_error}")
+        for op in pending:
+            staging = op._staging
+            op._staging = None
+            if staging is not None:
+                staging.release()
+            if link_error is not None:
+                op.link_broken = True
+            op._finish(error=error)
+
     def _staging_index_of(self, addr: int) -> int:
         base = self._require_seg().staging_addr(0)
         off = addr - base
@@ -672,25 +714,20 @@ class LwdUcxDaemonPort:
         """Cpl dispatch + recv block recycling (single dispatcher thread,
         cpl FIFO order preserved)."""
         while not self._stopped:
-            ready, _, _ = select.select([self._wake_engine_r], [], [], 0.05)
-            if ready:
-                try:
-                    if not os.read(self._wake_engine_r, 64):
-                        if self._stopped:
-                            return
-                        self._stopped = True  # daemon-side session teardown (EOF)
-                        lwd_observability.request_snapshot(
-                            "UCX_DAEMON_FAILURE session EOF"
-                        )
-                        return
-                except OSError as exc:
+            try:
+                ready, _, _ = select.select([self._wake_engine_r], [], [], 0.05)
+                if ready and not os.read(self._wake_engine_r, 64):
                     if self._stopped:
                         return
-                    self._stopped = True
-                    lwd_observability.request_snapshot(
-                        f"UCX_DAEMON_FAILURE dispatch error: {exc!r}"
-                    )
+                    self._shutdown(LwdLinkError("ucx daemon session EOF"))
                     return
+            except OSError as exc:
+                if self._stopped:
+                    return
+                self._shutdown(
+                    LwdLinkError(f"ucx daemon dispatch error: {exc!r}")
+                )
+                return
             while True:
                 cpl = self._require_seg().cpl_get()
                 if cpl is None:
@@ -752,7 +789,7 @@ class LwdUcxDaemonPort:
             self._epoch = size
             self._ready.clear()
         elif kind == _shm.CPL_CLOSED:
-            self._stopped = True
+            self._shutdown(RuntimeError("daemon session closed"))
 
     def _reap_recycle(self) -> None:
         # Drain the release retry queue first (releases that hit a transient

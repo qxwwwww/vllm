@@ -1086,58 +1086,69 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 None,
             )
         metadata = {item.seqno: item for item in items or ()}
-        for seqno in result.discarded:
-            lwd_get_data_plane().skip_seqno(
-                LwdChannelType.UP, seqno, connection, op="recv"
-            )
-        # Register later ranges before exact aborts. Their seqno references keep
-        # the retirement tombstones alive until the corresponding hints drain.
-        for notify in result.ready:
-            try:
+        try:
+            for seqno in result.discarded:
+                lwd_get_data_plane().skip_seqno(
+                    LwdChannelType.UP, seqno, connection, op="recv"
+                )
+            # Later ranges hold the retirement tombstones until their hints drain.
+            for notify in result.ready:
                 self._lwd_handle_range_notify(connection, notify)
-            except Exception:
-                lwd_logger.exception(
-                    "[LWD][cloud] containing recovered Range seqno=%d at "
-                    "message scope",
-                    notify.seqno,
-                )
-                self._lwd_contain_edge_message(peer, notify, canonical=True)
-        aborted: set[tuple[str, int]] = set()
-        for seqno in result.discarded:
-            item = metadata.get(seqno)
-            if item is None or item.state != "metadata":
-                continue
-            for range_item in item.range_items:
-                key = (range_item.request_id, range_item.prefix_nonce)
-                if key in aborted:
+            aborted: set[tuple[str, int]] = set()
+            for seqno in result.discarded:
+                item = metadata.get(seqno)
+                if item is None or item.state != "metadata":
                     continue
-                aborted.add(key)
-                canonical_id = (
-                    wrap_req_id(peer.instance_id, range_item.request_id)
-                    if peer is not None
-                    else range_item.request_id
-                )
-                self._lwd_handle_abort_notify(
-                    LwdAbortNotify(canonical_id, prefix_nonce=range_item.prefix_nonce)
-                )
-                if peer is not None:
-                    self._lwd_send_error_c2e(
-                        peer, range_item.request_id, range_item.prefix_nonce
+                for range_item in item.range_items:
+                    key = (range_item.request_id, range_item.prefix_nonce)
+                    if key in aborted:
+                        continue
+                    aborted.add(key)
+                    canonical_id = (
+                        wrap_req_id(peer.instance_id, range_item.request_id)
+                        if peer is not None
+                        else range_item.request_id
                     )
-        lwd_logger.error(
-            "[LWD][cloud] UP interval discarded conn=%s epoch=%d range=[%d,%d) "
-            "seqnos=%s reason=%s owner_unknown=%d",
-            connection,
-            epoch,
-            start,
-            end,
-            result.discarded,
-            reason,
-            sum(
-                seqno not in metadata or metadata[seqno].state != "metadata"
-                for seqno in result.discarded
-            ),
-        )
+                    self._lwd_handle_abort_notify(
+                        LwdAbortNotify(
+                            canonical_id, prefix_nonce=range_item.prefix_nonce
+                        )
+                    )
+                    if peer is not None:
+                        self._lwd_send_error_c2e(
+                            peer, range_item.request_id, range_item.prefix_nonce
+                        )
+            lwd_logger.error(
+                "[LWD][cloud] UP interval discarded conn=%s epoch=%d range=[%d,%d) "
+                "seqnos=%s reason=%s owner_unknown=%d",
+                connection,
+                epoch,
+                start,
+                end,
+                result.discarded,
+                reason,
+                sum(
+                    seqno not in metadata or metadata[seqno].state != "metadata"
+                    for seqno in result.discarded
+                ),
+            )
+        except Exception:
+            lwd_logger.exception(
+                "[LWD][cloud] recovered interval cleanup failed conn=%s epoch=%d; "
+                "retiring the connection",
+                connection,
+                epoch,
+            )
+            if epoch == self._lwd_connection_epochs.get(connection, 0):
+                try:
+                    self._lwd_reset_connection(
+                        connection, "recovered interval cleanup failed"
+                    )
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD][cloud] failed to schedule recovery reset conn=%s",
+                        connection,
+                    )
 
     def _lwd_retire_connection(self, connection: LwdConnectionId, epoch: int) -> None:
         self._lwd_retire_connection_requests(connection, epoch)
@@ -2021,6 +2032,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             time.monotonic(),
         )
 
+    def _lwd_c2e_connection(self, notify: LwdC2eNotify) -> LwdConnectionId | None:
+        peers = {
+            self._lwd_ledger.request_routes.get(request_id)
+            or self._lwd_ledger.retired_routes.get(request_id)
+            for request_id in notify.req_ids
+        }
+        if len(peers) != 1:
+            return None
+        peer = next(iter(peers))
+        return self._lwd_connection_of(peer) if peer is not None else None
+
     def _lwd_handle_op_error(
         self,
         connection: LwdConnectionId,
@@ -2054,21 +2076,21 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_ledger.complete_seqno(connection, seqno)
         else:
             self._lwd_discarded_seqnos.setdefault(connection, set()).add(seqno)
+            pending = next(
+                (
+                    item
+                    for item in self.scheduler.pending_c2e
+                    if item.down_seqno == seqno
+                    and self._lwd_c2e_connection(item) == connection
+                ),
+                None,
+            )
             notify = self._lwd_down_metadata.get(connection, {}).get(seqno)
-            if notify is None:
-                pending = next(
-                    (
-                        item
-                        for item in self.scheduler.pending_c2e
-                        if item.down_seqno == seqno
-                    ),
-                    None,
+            if notify is None and pending is not None:
+                notify = msgspec.structs.replace(
+                    pending,
+                    req_ids=[unwrap_req_id(rid) for rid in pending.req_ids],
                 )
-                if pending is not None:
-                    notify = msgspec.structs.replace(
-                        pending,
-                        req_ids=[unwrap_req_id(rid) for rid in pending.req_ids],
-                    )
             peer = next(
                 (
                     item
@@ -2088,11 +2110,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_down_metadata.get(connection, {}).pop(seqno, None)
             self._lwd_down_metadata_times.get(connection, {}).pop(seqno, None)
             self._lwd_abort_down_notify(peer, notify, owner_epoch)
-            self.scheduler.pending_c2e = [
-                item
-                for item in self.scheduler.pending_c2e
-                if item.down_seqno != seqno
-            ]
+            if pending is not None:
+                self.scheduler.pending_c2e = [
+                    item for item in self.scheduler.pending_c2e if item is not pending
+                ]
         lwd_logger.error(
             "[LWD][cloud] contained op error conn=%s channel=%s seqno=%d "
             "epoch=%d: %s",

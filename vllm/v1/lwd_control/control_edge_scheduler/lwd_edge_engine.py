@@ -18,6 +18,7 @@ engine. There is no self-healing: restart the whole group.
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from collections import deque
@@ -205,14 +206,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_heartbeat = LwdHeartbeatMonitor(
             LWD_HELLO_SILENT_S, _LWD_SWEEP_INTERVAL_S, probe=self._lwd_send_ping
         )
-        self._lwd_heartbeat.subscribe(
-            lambda verdict: self.scheduler.lwd_update_silent_routes(
-                verdict.silent_routes
-            )
-        )
-        self._lwd_heartbeat.subscribe(self._lwd_apply_silent_clouds)
+        self._lwd_heartbeat_lock = threading.Lock()
+        self._lwd_pending_heartbeat_verdict: LwdHeartbeatVerdict | None = None
+        self._lwd_applied_heartbeat_generation = 0
         self._lwd_retired_heartbeat_routes: set[LwdConnectionId] = set()
-        self._lwd_heartbeat.subscribe(self._lwd_retire_failed_routes)
+        self._lwd_heartbeat.subscribe(self._lwd_enqueue_heartbeat_verdict)
         # Adopted-cloud state must exist before the control plane starts:
         # a cloud's scheduling limits can arrive mid-assembly (the startup
         # wait below is exactly that arrival), and the params handler
@@ -282,6 +280,48 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             len(self._lwd_clouds),
             self.batch_queue_size,
         )
+
+    def _lwd_enqueue_heartbeat_verdict(self, verdict: LwdHeartbeatVerdict) -> None:
+        with self._lwd_heartbeat_lock:
+            pending = self._lwd_pending_heartbeat_verdict
+            newest_generation = max(
+                self._lwd_applied_heartbeat_generation,
+                pending.generation if pending is not None else 0,
+            )
+            if verdict.generation <= newest_generation:
+                return
+            self._lwd_pending_heartbeat_verdict = verdict
+        try:
+            self.input_queue.put_nowait(
+                (EngineCoreRequestType.WAKEUP, "heartbeat_verdict")
+            )
+        except queue.Full:
+            # A full queue already guarantees engine activity; step also drains
+            # the latest slot, so no state is lost with the wakeup.
+            pass
+
+    def _lwd_apply_heartbeat_verdict(self) -> None:
+        with self._lwd_heartbeat_lock:
+            verdict = self._lwd_pending_heartbeat_verdict
+            self._lwd_pending_heartbeat_verdict = None
+            if (
+                verdict is None
+                or verdict.generation <= self._lwd_applied_heartbeat_generation
+            ):
+                return
+            self._lwd_applied_heartbeat_generation = verdict.generation
+        try:
+            self.scheduler.lwd_update_silent_routes(verdict.silent_routes)
+        except Exception:
+            lwd_logger.exception("[LWD] applying silent heartbeat routes failed")
+        try:
+            self._lwd_apply_silent_clouds(verdict)
+        except Exception:
+            lwd_logger.exception("[LWD] applying silent heartbeat clouds failed")
+        try:
+            self._lwd_retire_failed_routes(verdict)
+        except Exception:
+            lwd_logger.exception("[LWD] retiring failed heartbeat routes failed")
 
     def _lwd_retire_failed_routes(self, verdict: LwdHeartbeatVerdict) -> None:
         failed = verdict.failed_routes - self._lwd_retired_heartbeat_routes
@@ -648,44 +688,61 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         if not result.discarded and not result.ready:
             return
         metadata = {item.seqno: item for item in items or ()}
-        active: dict[str, Any] = {}
-        for seqno in result.discarded:
-            lwd_get_data_plane().skip_seqno(
-                LwdChannelType.DOWN, seqno, connection, op="recv"
-            )
-            item = metadata.get(seqno)
-            if item is None or item.state != "metadata":
-                continue
-            for index, request_id in enumerate(item.req_ids):
-                nonce = (
-                    item.prefix_nonces[index]
-                    if index < len(item.prefix_nonces)
-                    else 0
+        try:
+            active: dict[str, Any] = {}
+            for seqno in result.discarded:
+                lwd_get_data_plane().skip_seqno(
+                    LwdChannelType.DOWN, seqno, connection, op="recv"
                 )
-                request = self.scheduler.requests.get(request_id)
-                if request is not None and getattr(
-                    request, "lwd_prefix_nonce", 0
-                ) == nonce:
-                    active[request_id] = request
-        if active:
-            self._lwd_abort_with_outputs(list(active.values()))
-        lwd_logger.error(
-            "[LWD] DOWN interval discarded conn=%s epoch=%d range=[%d,%d) "
-            "seqnos=%s reason=%s owner_unknown=%d",
-            connection,
-            epoch,
-            start,
-            end,
-            result.discarded,
-            reason,
-            sum(
-                seqno not in metadata or metadata[seqno].state != "metadata"
-                for seqno in result.discarded
-            ),
-        )
-        for notify in result.ready:
-            self._lwd_queue_down_notify(connection, notify)
-        self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
+                item = metadata.get(seqno)
+                if item is None or item.state != "metadata":
+                    continue
+                for index, request_id in enumerate(item.req_ids):
+                    nonce = (
+                        item.prefix_nonces[index]
+                        if index < len(item.prefix_nonces)
+                        else 0
+                    )
+                    request = self.scheduler.requests.get(request_id)
+                    if request is not None and getattr(
+                        request, "lwd_prefix_nonce", 0
+                    ) == nonce:
+                        active[request_id] = request
+            if active:
+                self._lwd_abort_with_outputs(list(active.values()))
+            lwd_logger.error(
+                "[LWD] DOWN interval discarded conn=%s epoch=%d range=[%d,%d) "
+                "seqnos=%s reason=%s owner_unknown=%d",
+                connection,
+                epoch,
+                start,
+                end,
+                result.discarded,
+                reason,
+                sum(
+                    seqno not in metadata or metadata[seqno].state != "metadata"
+                    for seqno in result.discarded
+                ),
+            )
+            for notify in result.ready:
+                self._lwd_queue_down_notify(connection, notify)
+            self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
+        except Exception:
+            lwd_logger.exception(
+                "[LWD] recovered interval cleanup failed conn=%s epoch=%d; "
+                "retiring the connection",
+                connection,
+                epoch,
+            )
+            if epoch == self._lwd_connection_epochs.get(connection, 0):
+                try:
+                    self._lwd_reset_connection(
+                        connection, "recovered interval cleanup failed"
+                    )
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD] failed to schedule recovery reset conn=%s", connection
+                    )
 
     def _lwd_queue_down_notify(
         self, connection: LwdConnectionId, notify: LwdC2eNotify
@@ -1053,6 +1110,12 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         control = getattr(self, "_lwd_prefix_control", None)
         if control is not None and control.handle_client_request(request_type, request):
             return
+        if (
+            request_type == EngineCoreRequestType.WAKEUP
+            and request == "heartbeat_verdict"
+        ):
+            self._lwd_apply_heartbeat_verdict()
+            return
         if request_type == EngineCoreRequestType.WAKEUP and isinstance(request, tuple):
             if len(request) == 6 and request[1] == "discard_seqnos":
                 self._lwd_discard_seqnos(
@@ -1268,6 +1331,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_abort_with_outputs([request])
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        self._lwd_apply_heartbeat_verdict()
         self._lwd_check_request_progress()
         self._lwd_drain_probe_completions()
         return super().step()
@@ -1275,6 +1339,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        self._lwd_apply_heartbeat_verdict()
         self._lwd_check_request_progress()
         self._lwd_drain_probe_completions()
         self._lwd_heartbeat.sweep()

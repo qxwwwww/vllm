@@ -745,27 +745,32 @@ class LwdBaseUcxChannelIo:
                 )
             # op completion = data handed over: return the staging block
             # to the library pool.
-            self._ch.release_staging(stg)
-            self._retire_send_tombstone(op.tag, epoch)
-            event.set()
-            if op.cancelled:
-                with contextlib.suppress(Exception):
-                    future._finalize(
-                        error=LwdSeqnoDiscarded(
-                            f"{self.tag} send seqno={op.tag} discarded: {op.error!r}"
+            try:
+                self._ch.release_staging(stg)
+                self._retire_send_tombstone(op.tag, epoch)
+                if op.cancelled:
+                    with contextlib.suppress(Exception):
+                        future._finalize(
+                            error=LwdSeqnoDiscarded(
+                                f"{self.tag} send seqno={op.tag} discarded: "
+                                f"{op.error!r}"
+                            )
                         )
-                    )
-                return
-            if op.error is not None:
-                with contextlib.suppress(Exception):
-                    error_type = (
-                        LwdLinkError
-                        if getattr(op, "link_broken", False)
-                        else LwdSeqnoError
-                    )
-                    future._finalize(
-                        error=error_type(f"{self.tag} send failed: {op.error!r}")
-                    )
+                elif op.error is not None:
+                    with contextlib.suppress(Exception):
+                        error_type = (
+                            LwdLinkError
+                            if getattr(op, "link_broken", False)
+                            else LwdSeqnoError
+                        )
+                        future._finalize(
+                            error=error_type(f"{self.tag} send failed: {op.error!r}")
+                        )
+                else:
+                    future._finalize()
+            finally:
+                # Publish completion only after the terminal state is fixed.
+                event.set()
 
         return cb
 
