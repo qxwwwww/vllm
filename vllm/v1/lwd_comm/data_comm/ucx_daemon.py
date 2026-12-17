@@ -360,14 +360,20 @@ class _Session:
                 self._recv_ops[op_id] = channel_op
 
     def _teardown(self) -> None:
-        with contextlib.suppress(Exception):
-            self._ch.close(timeout=2.0)
-        self._cpl(shm.CPL_CLOSED)
-        for fd in (self._d_wake_r, self._e_wake_w):
+        try:
             with contextlib.suppress(Exception):
-                os.close(fd)
-        self.seg.close()
-        self._closed.set()
+                self._ch.close(timeout=2.0)
+            # A full cpl ring must not skip the pipe close: its EOF is the
+            # engine's fail-fast signal when this teardown follows a crash.
+            with contextlib.suppress(Exception):
+                self._cpl(shm.CPL_CLOSED)
+            for fd in (self._d_wake_r, self._e_wake_w):
+                with contextlib.suppress(Exception):
+                    os.close(fd)
+            with contextlib.suppress(Exception):
+                self.seg.close()
+        finally:
+            self._closed.set()
 
     def request_stop(self) -> None:
         """ctl-side DETACH: set the stop flag; the pump loop (<=100ms cycle)

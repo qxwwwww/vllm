@@ -3,10 +3,10 @@
 
 """Thread-safe, in-memory billing usage records awaiting an explicit ACK.
 
-Record and byte limits evict the oldest records with a billing alert; TTL is
-an alert threshold only.  This module deliberately has no persistence or retry
-publisher: process restart and strict billing durability require an external
-transactional outbox.
+Record and byte limits evict the oldest records with a billing alert; a bounded
+tombstone then reports the terminal ``evicted`` state to usage queries. TTL is
+an alert threshold only. This module deliberately has no persistence: process
+restart and strict billing durability require an external transactional outbox.
 """
 
 from __future__ import annotations
@@ -75,6 +75,7 @@ class LwdPendingUsage:
     published: bool = False
     estimated_bytes: int = 0
     alert_sent: bool = False
+    evicted: bool = False
 
     @property
     def key(self) -> tuple[str, int]:
@@ -82,6 +83,8 @@ class LwdPendingUsage:
 
     @property
     def record_state(self) -> str:
+        if self.evicted:
+            return "evicted"
         return "published_unacked" if self.published else "publish_pending"
 
     def to_event(self) -> dict[str, Any]:
@@ -121,6 +124,10 @@ class LwdUsageRecordStore:
         self.byte_limit = byte_limit
         self.ttl_s = ttl_s
         self._records: dict[tuple[str, int], LwdPendingUsage] = {}
+        # A terminal query must remain distinguishable from an unknown request
+        # after capacity eviction. Bound these snapshots independently of the
+        # live record/byte budgets; they are hints, not durable billing storage.
+        self._tombstones: dict[tuple[str, int], LwdPendingUsage] = {}
         self._bytes = 0
         self._lock = threading.Lock()
 
@@ -150,7 +157,7 @@ class LwdUsageRecordStore:
         key = (request_id, prefix_nonce)
         alerts: list[dict[str, Any]] = []
         with self._lock:
-            if key in self._records:
+            if key in self._records or key in self._tombstones:
                 return
             # This is an estimate for alerting, not a claim about allocator
             # overhead.  The request id is retained once in the record key.
@@ -172,20 +179,28 @@ class LwdUsageRecordStore:
             log_billing_alert(fields)
 
     def take_unpublished(self) -> list[LwdPendingUsage]:
-        """Atomically mark records before their one and only queue publish."""
+        """Snapshot publish candidates without changing their retryable state."""
         with self._lock:
-            records = [
-                replace(record, published=True)
+            return [
+                replace(record)
                 for record in self._records.values()
                 if not record.published
             ]
-            for record in records:
-                self._records[record.key] = record
-            return records
+
+    def mark_published(self, request_id: str, prefix_nonce: int) -> bool:
+        """Mark a still-retained record only after its queue publish succeeds."""
+        key = (request_id, prefix_nonce)
+        with self._lock:
+            record = self._records.get(key)
+            if record is None:
+                return False
+            self._records[key] = replace(record, published=True)
+            return True
 
     def query(self, request_id: str, prefix_nonce: int) -> LwdPendingUsage | None:
+        key = (request_id, prefix_nonce)
         with self._lock:
-            record = self._records.get((request_id, prefix_nonce))
+            record = self._records.get(key) or self._tombstones.get(key)
             return replace(record) if record is not None else None
 
     def ack(self, request_id: str, prefix_nonce: int) -> bool:
@@ -193,6 +208,7 @@ class LwdUsageRecordStore:
         key = (request_id, prefix_nonce)
         with self._lock:
             record = self._records.pop(key, None)
+            self._tombstones.pop(key, None)
             if record is not None:
                 self._bytes -= record.estimated_bytes
             return True
@@ -222,6 +238,10 @@ class LwdUsageRecordStore:
                 reasons.append("capacity_bytes")
             self._records.pop(record.key)
             self._bytes -= record.estimated_bytes
+            self._tombstones.pop(record.key, None)
+            self._tombstones[record.key] = replace(record, evicted=True)
+            while len(self._tombstones) > self.record_limit:
+                self._tombstones.pop(next(iter(self._tombstones)))
             fields = billing_alert_fields(
                 reason=",".join(reasons),
                 request_id=record.request_id,

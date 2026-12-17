@@ -222,8 +222,10 @@ class LwdBaseTransferQueue:
             predecessor = self._pending[-1] if self._pending else None
         try:
             future = self._execute(request, predecessor, into=into)
-        except BaseException:
+        except BaseException as exc:
             self._release_snapshot(request)
+            if into is not None:
+                into._finalize(error=exc)
             raise
         with self._lock:
             self._pending.append(future)

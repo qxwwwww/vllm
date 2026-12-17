@@ -1917,12 +1917,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_ledger.prefix_hits.pop(request_id, None)
         if event_queue is None:
             return
-        # Mark before put: even a queue failure must not turn the next engine
-        # step into a duplicate billing publication. The retained record stays
-        # queryable and its TTL/capacity alerts remain active until ACK.
+        # The event describes the state after a successful put. Keep the stored
+        # record pending until then so a failed put is retried on a later step.
         for record in self._lwd_usage_records.take_unpublished():
+            event = record.to_event()
+            event["record_state"] = "published_unacked"
             try:
-                event_queue.put(record.to_event())
+                event_queue.put(event)
             except Exception as exc:
                 fields = billing_alert_fields(
                     reason="publish_failed",
@@ -1935,6 +1936,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 )
                 fields["error"] = repr(exc)
                 log_billing_alert(fields)
+            else:
+                self._lwd_usage_records.mark_published(
+                    record.request_id, record.prefix_nonce
+                )
 
     def _lwd_retire_finished_outputs(self, engine_core_outputs: Any) -> None:
         if not engine_core_outputs:

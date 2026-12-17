@@ -235,6 +235,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_heartbeat_lock = threading.Lock()
         self._lwd_pending_heartbeat_verdict: LwdHeartbeatVerdict | None = None
+        self._lwd_pending_heartbeat_retire_routes: set[LwdConnectionId] = set()
         self._lwd_applied_heartbeat_generation = 0
         self._lwd_retired_heartbeat_routes: set[LwdConnectionId] = set()
         self._lwd_heartbeat.subscribe(self._lwd_enqueue_heartbeat_verdict)
@@ -317,6 +318,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             )
             if verdict.generation <= newest_generation:
                 return
+            self._lwd_pending_heartbeat_retire_routes.update(verdict.failed_routes)
             self._lwd_pending_heartbeat_verdict = verdict
         try:
             self.input_queue.put_nowait(
@@ -331,6 +333,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         with self._lwd_heartbeat_lock:
             verdict = self._lwd_pending_heartbeat_verdict
             self._lwd_pending_heartbeat_verdict = None
+            retire_routes = self._lwd_pending_heartbeat_retire_routes
+            self._lwd_pending_heartbeat_retire_routes = set()
             if (
                 verdict is None
                 or verdict.generation <= self._lwd_applied_heartbeat_generation
@@ -346,13 +350,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         except Exception:
             lwd_logger.exception("[LWD] applying silent heartbeat clouds failed")
         try:
-            self._lwd_retire_failed_routes(verdict)
+            self._lwd_retire_failed_routes(retire_routes)
         except Exception:
             lwd_logger.exception("[LWD] retiring failed heartbeat routes failed")
 
-    def _lwd_retire_failed_routes(self, verdict: LwdHeartbeatVerdict) -> None:
-        failed = verdict.failed_routes - self._lwd_retired_heartbeat_routes
-        self._lwd_retired_heartbeat_routes = set(verdict.failed_routes)
+    def _lwd_retire_failed_routes(self, failed_routes: set[LwdConnectionId]) -> None:
+        failed = failed_routes - self._lwd_retired_heartbeat_routes
+        self._lwd_retired_heartbeat_routes = set(failed_routes)
         for connection in failed:
             self._lwd_reset_connection(connection, "heartbeat confirmed silent")
 

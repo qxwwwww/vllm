@@ -789,7 +789,9 @@ class LwdUcxDaemonPort:
             self._epoch = size
             self._ready.clear()
         elif kind == _shm.CPL_CLOSED:
-            self._shutdown(RuntimeError("daemon session closed"))
+            # close() has already settled local waiters and set _stopped;
+            # otherwise daemon teardown is abnormal and must break the link.
+            self._shutdown(LwdLinkError("ucx daemon session closed"))
 
     def _reap_recycle(self) -> None:
         # Drain the release retry queue first (releases that hit a transient

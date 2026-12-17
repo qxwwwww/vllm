@@ -26,6 +26,7 @@ future — so ``done()``/``wait()`` semantics are identical to HCCL.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import replace
 from typing import Any
 
@@ -60,22 +61,29 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
         super().__init__(connection, channel_type, op)
         self.device = device
         self._ucx_io: LwdBaseUcxChannelIo | None = None
+        self._lifecycle_lock = threading.Lock()
+        self._shutdown = False
 
     def submit(self, request: LwdTransferRequest) -> LwdTransferFuture:
-        if request.op != "send":
+        with self._lifecycle_lock:
+            if self._shutdown:
+                raise RuntimeError(
+                    f"host channel {self.channel_type.value} {self.op} is shut down"
+                )
+            if request.op != "send":
+                return super().submit(request)
+            io = self._io()
+            if io is None:
+                return super().submit(request)
+            assert request.tensor is not None, "send requires tensor"
+            epoch, size = io.reserve_snapshot(request.tensor, request.aux_tensor)
+            request = replace(
+                request,
+                snapshot_epoch=epoch,
+                snapshot_bytes=size,
+                snapshot_reserved=True,
+            )
             return super().submit(request)
-        io = self._io()
-        if io is None:
-            return super().submit(request)
-        assert request.tensor is not None, "send requires tensor"
-        epoch, size = io.reserve_snapshot(request.tensor, request.aux_tensor)
-        request = replace(
-            request,
-            snapshot_epoch=epoch,
-            snapshot_bytes=size,
-            snapshot_reserved=True,
-        )
-        return super().submit(request)
 
     def _release_snapshot(self, request: LwdTransferRequest) -> None:
         if not request.snapshot_reserved:
@@ -109,12 +117,16 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
             self._ucx_io.reset_epoch("connection abort")
 
     def shutdown(self, timeout: float | None = None) -> list[LwdTransferFuture]:
-        finalized = super().shutdown(timeout=timeout)
-        io = self._ucx_io
-        if io is not None:
-            io.shutdown(timeout=2.0 if timeout is None else float(timeout))
-            self._ucx_io = None
-        return finalized
+        with self._lifecycle_lock:
+            if self._shutdown:
+                return []
+            finalized = super().shutdown(timeout=timeout)
+            io = self._ucx_io
+            if io is not None:
+                io.shutdown(timeout=2.0 if timeout is None else float(timeout))
+                self._ucx_io = None
+            self._shutdown = True
+            return finalized
 
     # ------------------------------------------------------------------ #
     # Execution                                                          #

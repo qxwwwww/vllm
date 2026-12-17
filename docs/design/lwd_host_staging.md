@@ -6,7 +6,7 @@ The cloud DP endpoint rank owns the cross-node UP receive and `LwdHostStager`; o
 
 ## Storage and watermarks
 
-The first hint for a request allocates one pinned BF16 buffer for the **whole prompt**, including any DeepSeek V4 tail. Later chunks reuse that allocation at absolute prompt offsets. Full consumption marks the request done but does not free its buffer. Storage is released by `release_request` when the request reaches `finished_req_ids`, not when its last row is consumed.
+The first hint for a request allocates one pinned BF16 buffer for the **whole prompt**, including any DeepSeek V4 tail. Later chunks reuse that allocation at absolute prompt offsets. Full consumption marks the request done but does not free its buffer. Storage is released by `release_request` when the request reaches `finished_req_ids`, not when its last row is consumed. `release_request` removes active routing immediately, but byte accounting and final buffer release wait until every batch and arrival-plan reference to that generation has drained.
 
 Host storage is bounded per cloud endpoint by `deployment.data_plane_host.host_stage_max_bytes` (default 4 GiB) and per request by `host_stage_max_request_bytes` (default 1 GiB), including tail segments. Before allocating any buffer for a batch, the stager checks all of that batch's new full-prompt allocations against both limits. A rejected batch leaves no partial host buffers and follows the existing early-receive containment and cleanup path. The configured transport windows below are independent of these host-storage limits.
 

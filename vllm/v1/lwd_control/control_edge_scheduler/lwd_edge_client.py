@@ -478,6 +478,22 @@ class LwdEdgePrefixClient:
                     status = result.get("status")
                     if status == "not_found":
                         return None
+                    if result.get("record_state") == "evicted":
+                        logger.error(
+                            "BILLING_ALERT %s",
+                            json.dumps(
+                                {
+                                    "reason": "usage_evicted",
+                                    "request_id": request_id,
+                                    "prefix_nonce": prefix_nonce,
+                                    "cloud_id": cloud_id,
+                                    "dp_idx": dp_idx,
+                                    "record_state": "evicted",
+                                },
+                                sort_keys=True,
+                            ),
+                        )
+                        return None
                     usage = result.get("usage")
                     if status == "finished" and isinstance(usage, dict):
                         logger.error(

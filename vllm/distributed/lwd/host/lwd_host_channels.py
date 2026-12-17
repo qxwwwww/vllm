@@ -891,6 +891,11 @@ def lwd_get_host_io(
 
 
 def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
+    # Queue-held snapshots belong to the data-plane service, not the IO registry.
+    # Drain them before stopping the senders that own the remaining snapshots.
+    from ..lwd_data_plane import lwd_get_data_plane
+
+    lwd_get_data_plane().shutdown(timeout=timeout)
     global _UCX_CHANNELS_INITIALIZED
     for key, io in list(_UCX_IOS.items()):
         try:

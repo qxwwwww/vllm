@@ -334,6 +334,8 @@ class LwdBaseUcxChannelIo:
         """Precharge channel and rank budgets before the producer clones a batch."""
         size = self._frame_nbytes(tensor, aux_tensor)
         with self._budget_lock:
+            if self._stopped:
+                raise RuntimeError(f"{self.tag}: host IO is shut down")
             if (
                 self._snapshot_batches >= self._snapshot_max_batches
                 or self._snapshot_bytes + size > self._snapshot_max_bytes
@@ -488,9 +490,6 @@ class LwdBaseUcxChannelIo:
         # Absorb the reconnect window (peer restart / network break): a
         # send landing inside the gap would fail its op fail-fast.
         self._wait_reconnect_window()
-        with self._budget_lock:
-            if req.snapshot_epoch != self._snapshot_epoch:
-                raise LwdSeqnoDiscarded(f"{self.tag}: stale snapshot epoch")
         # Snapshot epochs belong to the upper-layer queue and may advance
         # without a transport break. Capture the transport generation too;
         # the channel validates it again at the real UCX commit point.
@@ -511,20 +510,27 @@ class LwdBaseUcxChannelIo:
                 (self._nbytes(aux_tensor) if aux_tensor is not None else 0),
                 self._sq.qsize(),
             )
-        if seqno is not None:
-            with self._budget_lock:
+        # Serialize the final admission check with shutdown's sentinel. A task
+        # admitted after the sender exits would never release its snapshot or
+        # finalize its future.
+        with self._budget_lock:
+            if self._stopped:
+                raise RuntimeError(f"{self.tag}: host IO is shut down")
+            if req.snapshot_epoch != self._snapshot_epoch:
+                raise LwdSeqnoDiscarded(f"{self.tag}: stale snapshot epoch")
+            if seqno is not None:
                 self._send_active[seqno] = req.snapshot_epoch
-        self._sq.put(
-            (
-                seqno,
-                tensor,
-                aux_tensor,
-                future,
-                req.snapshot_epoch,
-                req.snapshot_bytes,
-                transport_epoch,
+            self._sq.put(
+                (
+                    seqno,
+                    tensor,
+                    aux_tensor,
+                    future,
+                    req.snapshot_epoch,
+                    req.snapshot_bytes,
+                    transport_epoch,
+                )
             )
-        )
 
     def submit_recv(
         self,
@@ -649,11 +655,14 @@ class LwdBaseUcxChannelIo:
         register(on_restart)
 
     def shutdown(self, timeout: float = 2.0) -> None:
-        self._stopped = True
+        with self._budget_lock:
+            if not self._stopped:
+                self._stopped = True
+                if self._send_thread is not None:
+                    self._sq.put(None)
         with self._recv_cond:
             self._recv_cond.notify_all()
         if self._send_thread is not None:
-            self._sq.put(None)
             self._send_thread.join(timeout=timeout)
         self._ch.close(timeout=timeout)
         with self._skip_lock:
