@@ -109,6 +109,8 @@ from vllm.v1.request import Request
 # Debug-level cloud concurrency snapshot interval.
 _LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
 _LWD_USAGE_ALERT_POLL_S = 1.0
+_LWD_REQUEST_EXECUTION_TIMEOUT_S = 600.0
+_LWD_REQUEST_EXECUTION_PER_TOKEN_S = 1.0
 # Seconds between one cloud DP's liveness heartbeats to its edges. This
 # cadence and the edge's silent threshold (LWD_HELLO_SILENT_S in
 # lwd_edge_engine) are the two halves of ONE liveness contract — the
@@ -374,10 +376,21 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         ] = {}
         self._lwd_prompt_offsets: dict[str, int] = {}
         self._lwd_up_progress: dict[str, float] = {}
+        self._lwd_request_deadlines: dict[str, tuple[float, int, int]] = {}
         self._lwd_last_up_progress_sweep = 0.0
         host_plane = self.lwd_config.topology.deployment.data_plane_host
         self._lwd_request_idle_timeout_s = (
             host_plane.request_idle_timeout_s if host_plane is not None else 15.0
+        )
+        self._lwd_request_execution_timeout_s = (
+            host_plane.request_execution_timeout_s
+            if host_plane is not None
+            else _LWD_REQUEST_EXECUTION_TIMEOUT_S
+        )
+        self._lwd_request_execution_per_token_s = (
+            host_plane.request_execution_per_token_s
+            if host_plane is not None
+            else _LWD_REQUEST_EXECUTION_PER_TOKEN_S
         )
         self._lwd_up_recovery = LwdSeqnoRecovery(
             "lwd_up",
@@ -1519,6 +1532,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # Zero is a real generation nonce, not an absent value. Always replace
         # the previous generation before any ERROR/abort path reads the ledger.
         self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
+        owner_epoch = self._lwd_ledger.request_epochs.get(request_id, 0)
+        execution_s = (
+            self._lwd_request_execution_timeout_s
+            + notify.max_tokens * self._lwd_request_execution_per_token_s
+        )
+        self._lwd_request_deadlines[request_id] = (
+            time.monotonic() + execution_s,
+            notify.prefix_nonce,
+            owner_epoch,
+        )
         request = self._lwd_build_request(notify, extra)
         if request.use_structured_output:
             # This path constructs Request directly and therefore bypasses
@@ -1565,6 +1588,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 notify.prefix_nonce,
             )
             return
+        self._lwd_request_deadlines.pop(request_id, None)
         self._lwd_prompt_offsets.pop(request_id, None)
         self._lwd_up_progress.pop(request_id, None)
         self._lwd_cancel_negotiation_waiter(request_id)
@@ -1592,6 +1616,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         recovery = getattr(self, "_lwd_up_recovery", None)
         if recovery is not None:
             recovery.close()
+        deadlines = getattr(self, "_lwd_request_deadlines", None)
+        if deadlines is not None:
+            deadlines.clear()
         self._lwd_usage_alert_stop.set()
         self._lwd_heartbeat_stop.set()
         super().shutdown()
@@ -1744,6 +1771,34 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_up_progress.pop(request_id, None)
             self._lwd_prompt_offsets.pop(request_id, None)
             self._lwd_abort_request_safely(source, request_id, nonce or 0)
+        self._lwd_check_execution_deadlines(now)
+
+    def _lwd_check_execution_deadlines(self, now: float) -> None:
+        ledger = self._lwd_ledger
+        deadlines = self._lwd_request_deadlines
+        for request_id, (deadline, nonce, owner_epoch) in tuple(deadlines.items()):
+            if deadline > now:
+                continue
+            deadlines.pop(request_id, None)
+            source = ledger.request_routes.get(request_id)
+            if (
+                request_id in ledger.retired_req_ids
+                or ledger.request_nonces.get(request_id) != nonce
+                or ledger.request_epochs.get(request_id) != owner_epoch
+            ):
+                continue
+            if source is not None:
+                connection = self._lwd_connection_of(source)
+                if self._lwd_connection_epochs.get(connection, 0) != owner_epoch:
+                    continue
+            lwd_logger.error(
+                "[LWD][cloud] request execution deadline req=%s nonce=%d epoch=%d; "
+                "aborting only this request",
+                request_id,
+                nonce,
+                owner_epoch,
+            )
+            self._lwd_abort_request_safely(source, request_id, nonce)
 
     def has_work(self) -> bool:
         # Native WAKEUP reevaluates this predicate even when the scheduler is
@@ -1877,12 +1932,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         for outputs in engine_core_outputs.values():
             for request_id in outputs.finished_requests or ():
                 self._lwd_cancel_negotiation_waiter(request_id)
+                self._lwd_request_deadlines.pop(request_id, None)
                 self._lwd_prompt_offsets.pop(request_id, None)
                 self._lwd_up_progress.pop(request_id, None)
                 self._lwd_ledger.retire_request(request_id)
             for output in outputs.outputs:
                 if output.finish_reason is not None:
                     self._lwd_cancel_negotiation_waiter(output.request_id)
+                    self._lwd_request_deadlines.pop(output.request_id, None)
                     self._lwd_prompt_offsets.pop(output.request_id, None)
                     self._lwd_up_progress.pop(output.request_id, None)
                     self._lwd_ledger.retire_request(output.request_id)
@@ -2167,6 +2224,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             and request_id not in ledger.retired_req_ids
         ]
         for request_id in request_ids:
+            self._lwd_request_deadlines.pop(request_id, None)
             self._lwd_prompt_offsets.pop(request_id, None)
             self._lwd_up_progress.pop(request_id, None)
             try:

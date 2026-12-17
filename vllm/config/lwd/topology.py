@@ -144,6 +144,12 @@ class LwdHostDataPlane:
     request_idle_timeout_s: LwdPositiveSeconds = 15.0
     """Bounded request wait without valid C2E or UP prompt progress."""
 
+    request_execution_timeout_s: LwdPositiveSeconds = 600.0
+    """Base cloud-side execution budget for each admitted request."""
+
+    request_execution_per_token_s: LwdPositiveSeconds = 1.0
+    """Additional cloud execution budget for each requested output token."""
+
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
 """Default ``deployment.api_bind_base_port``: the reserved edge_share
