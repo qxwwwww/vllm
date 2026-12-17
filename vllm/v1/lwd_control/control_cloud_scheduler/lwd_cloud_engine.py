@@ -111,6 +111,7 @@ _LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
 _LWD_USAGE_ALERT_POLL_S = 1.0
 _LWD_REQUEST_EXECUTION_TIMEOUT_S = 600.0
 _LWD_REQUEST_EXECUTION_PER_TOKEN_S = 1.0
+_LWD_UP_TRANSFER_IDLE_TIMEOUT_S = 60.0
 _LWD_DOWN_DISCARD_HISTORY_CAP = 256
 # Seconds between one cloud DP's liveness heartbeats to its edges. This
 # cadence and the edge's silent threshold (LWD_HELLO_SILENT_S in
@@ -380,8 +381,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_request_deadlines: dict[str, tuple[float, int, int]] = {}
         self._lwd_last_up_progress_sweep = 0.0
         host_plane = self.lwd_config.topology.deployment.data_plane_host
-        self._lwd_request_idle_timeout_s = (
-            host_plane.request_idle_timeout_s if host_plane is not None else 15.0
+        legacy_idle_s = (
+            host_plane.request_idle_timeout_s if host_plane is not None else None
+        )
+        self._lwd_up_transfer_idle_timeout_s = (
+            legacy_idle_s
+            if legacy_idle_s is not None
+            else (
+                host_plane.up_transfer_idle_timeout_s
+                if host_plane is not None
+                else _LWD_UP_TRANSFER_IDLE_TIMEOUT_S
+            )
         )
         self._lwd_request_execution_timeout_s = (
             host_plane.request_execution_timeout_s
@@ -1758,7 +1768,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             return
         self._lwd_last_up_progress_sweep = now
         for request_id, last in tuple(self._lwd_up_progress.items()):
-            if now - last <= self._lwd_request_idle_timeout_s:
+            if now - last <= self._lwd_up_transfer_idle_timeout_s:
                 continue
             nonce = self._lwd_ledger.request_nonces.get(request_id)
             source = self._lwd_ledger.request_routes.get(request_id)

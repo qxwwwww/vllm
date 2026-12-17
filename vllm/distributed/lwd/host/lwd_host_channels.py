@@ -65,6 +65,7 @@ from .ucx_io import (
     BLOCKS_PER_CHANNEL,
     LwdBaseUcxChannelIo,
     LwdBaseUcxChannelIoConfig,
+    LwdSnapshotBudget,
 )
 
 # Elastic partial start (cloud side): once the FIRST host link is up, the
@@ -130,6 +131,7 @@ class LwdHostLinkPlan:
     sidecar: bool
     snapshot_max_batches: int
     snapshot_max_bytes: int
+    snapshot_budget: LwdSnapshotBudget
     recv_timeout_s: float
 
 
@@ -523,6 +525,10 @@ def lwd_init_host_channels() -> None:
         sidecar=_sidecar,
         snapshot_max_batches=host_plane.snapshot_max_batches,
         snapshot_max_bytes=host_plane.snapshot_max_bytes,
+        snapshot_budget=LwdSnapshotBudget(
+            host_plane.snapshot_rank_max_batches,
+            host_plane.snapshot_rank_max_bytes,
+        ),
         recv_timeout_s=host_plane.recv_timeout_s,
     )
     data_ports = [_require_data_port(conn) for conn in endpoint_conns]
@@ -654,6 +660,7 @@ def _build_connection_ios(
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     snapshot_max_batches=plan.snapshot_max_batches,
                     snapshot_max_bytes=plan.snapshot_max_bytes,
+                    snapshot_budget=plan.snapshot_budget if op == "send" else None,
                     recv_timeout_s=plan.recv_timeout_s,
                 ),
             )

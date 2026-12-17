@@ -22,6 +22,7 @@ import queue
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
@@ -125,6 +126,15 @@ _LWD_SWEEP_INTERVAL_S = 1.0
 # of life: a heartbeat frame queued behind a busy outbound FIFO must not
 # make a healthy cloud look dead.
 LWD_HELLO_SILENT_S = 10.0
+_LWD_FIRST_DOWN_TIMEOUT_S = 120.0
+_LWD_DOWN_STREAM_IDLE_TIMEOUT_S = 30.0
+
+
+@dataclass(frozen=True)
+class _LwdEdgeRequestProgress:
+    updated_at: float
+    down_started: bool = False
+
 
 class LwdEdgeEngineCore(LwdBaseEngineCore):
     """Edge PO engine: control plane to every cloud DP rank, cloud limits
@@ -171,11 +181,29 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_range_metadata: dict[
             LwdConnectionId, dict[int, tuple[float, LwdRangeNotify]]
         ] = {}
-        self._lwd_request_progress: dict[str, float] = {}
+        self._lwd_request_progress: dict[str, _LwdEdgeRequestProgress] = {}
         self._lwd_last_progress_sweep = 0.0
         host_plane = self.lwd_config.topology.deployment.data_plane_host
-        self._lwd_request_idle_timeout_s = (
-            host_plane.request_idle_timeout_s if host_plane is not None else 15.0
+        legacy_idle_s = (
+            host_plane.request_idle_timeout_s if host_plane is not None else None
+        )
+        self._lwd_first_down_timeout_s = (
+            legacy_idle_s
+            if legacy_idle_s is not None
+            else (
+                host_plane.first_down_timeout_s
+                if host_plane is not None
+                else _LWD_FIRST_DOWN_TIMEOUT_S
+            )
+        )
+        self._lwd_down_stream_idle_timeout_s = (
+            legacy_idle_s
+            if legacy_idle_s is not None
+            else (
+                host_plane.down_stream_idle_timeout_s
+                if host_plane is not None
+                else _LWD_DOWN_STREAM_IDLE_TIMEOUT_S
+            )
         )
         self._lwd_down_recovery = LwdSeqnoRecovery(
             "lwd_down",
@@ -683,6 +711,39 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         if not result.discarded and not result.ready:
             return
         metadata = {item.seqno: item for item in items or ()}
+        owner_unknown = sum(
+            seqno not in metadata or metadata[seqno].state != "metadata"
+            for seqno in result.discarded
+        )
+        if owner_unknown:
+            lwd_logger.error(
+                "[LWD] DOWN metadata unavailable conn=%s epoch=%d range=[%d,%d) "
+                "owner_unknown=%d; retiring the connection to prevent partial output",
+                connection,
+                epoch,
+                start,
+                end,
+                owner_unknown,
+            )
+            if epoch == self._lwd_connection_epochs.get(connection, 0):
+                try:
+                    self._lwd_reset_connection(
+                        connection, "DOWN metadata unavailable for discarded output"
+                    )
+                except Exception:
+                    lwd_logger.exception(
+                        "[LWD] failed to schedule unknown-owner reset conn=%s; "
+                        "retiring its requests directly",
+                        connection,
+                    )
+                    try:
+                        self._lwd_retire_connection(connection, epoch)
+                    except Exception:
+                        lwd_logger.exception(
+                            "[LWD] direct unknown-owner retirement failed conn=%s",
+                            connection,
+                        )
+            return
         try:
             active: dict[str, Any] = {}
             for seqno in result.discarded:
@@ -714,10 +775,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 end,
                 result.discarded,
                 reason,
-                sum(
-                    seqno not in metadata or metadata[seqno].state != "metadata"
-                    for seqno in result.discarded
-                ),
+                owner_unknown,
             )
             for notify in result.ready:
                 self._lwd_queue_down_notify(connection, notify)
@@ -749,7 +807,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 notify.prefix_nonces[index] if index < len(notify.prefix_nonces) else 0
             )
             if request is not None and getattr(request, "lwd_prefix_nonce", 0) == nonce:
-                self._lwd_request_progress[request_id] = now
+                self._lwd_request_progress[request_id] = _LwdEdgeRequestProgress(
+                    now, down_started=True
+                )
         self.scheduler.unembed_notify_queue.append((connection, notify))
 
     def _lwd_abort_with_outputs(self, requests: list[Any]) -> None:
@@ -947,7 +1007,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             ledger = self._lwd_range_metadata.setdefault(dp_idx, {})
             ledger[message.seqno] = (now, message)
             for item in message.items:
-                self._lwd_request_progress[item.request_id] = now
+                previous = self._lwd_request_progress.get(item.request_id)
+                self._lwd_request_progress[item.request_id] = _LwdEdgeRequestProgress(
+                    now,
+                    down_started=previous is not None and previous.down_started,
+                )
             for seqno, (recorded, _) in tuple(ledger.items()):
                 if now - recorded > 300.0:
                     ledger.pop(seqno, None)
@@ -1307,20 +1371,28 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         if now - self._lwd_last_progress_sweep < 1.0:
             return
         self._lwd_last_progress_sweep = now
-        for request_id, last in tuple(self._lwd_request_progress.items()):
+        for request_id, progress in tuple(self._lwd_request_progress.items()):
             request = self.scheduler.requests.get(request_id)
             if request is None:
                 self._lwd_request_progress.pop(request_id, None)
                 continue
-            if now - last <= self._lwd_request_idle_timeout_s:
+            timeout_s = (
+                self._lwd_down_stream_idle_timeout_s
+                if progress.down_started
+                else self._lwd_first_down_timeout_s
+            )
+            idle_s = now - progress.updated_at
+            if idle_s <= timeout_s:
                 continue
             connection = self.scheduler._lwd_dp_of_settling(request_id)
+            phase = "down_stream" if progress.down_started else "first_down"
             lwd_logger.error(
-                "[LWD] request progress timeout req=%s conn=%s idle=%.1fs; "
-                "aborting only this request",
+                "[LWD] request progress timeout req=%s conn=%s phase=%s "
+                "idle=%.1fs; aborting only this request",
                 request_id,
                 connection,
-                now - last,
+                phase,
+                idle_s,
             )
             self._lwd_request_progress.pop(request_id, None)
             self._lwd_abort_with_outputs([request])

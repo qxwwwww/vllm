@@ -8,7 +8,7 @@ The cloud DP endpoint rank owns the cross-node UP receive and `LwdHostStager`; o
 
 The first hint for a request allocates one pinned BF16 buffer for the **whole prompt**, including any DeepSeek V4 tail. Later chunks reuse that allocation at absolute prompt offsets. Full consumption marks the request done but does not free its buffer. Storage is released by `release_request` when the request reaches `finished_req_ids`, not when its last row is consumed.
 
-There is no aggregate host-memory capacity or per-request byte cap. The configured transport windows below are not host-storage limits.
+Host storage is bounded per cloud endpoint by `deployment.data_plane_host.host_stage_max_bytes` (default 4 GiB) and per request by `host_stage_max_request_bytes` (default 1 GiB), including tail segments. Before allocating any buffer for a batch, the stager checks all of that batch's new full-prompt allocations against both limits. A rejected batch leaves no partial host buffers and follows the existing early-receive containment and cleanup path. The configured transport windows below are independent of these host-storage limits.
 
 For request `r`, define:
 
@@ -25,7 +25,7 @@ The fixed **10/2/2** pipeline limits are internal implementation constants, not 
 | `_LWD_EARLY_RECV_MAX_INFLIGHT` | 2 | Cloud communication-thread limit on submitted, not yet reported UP receives |
 | `_LWD_HOST_STAGE_SLOTS` | 2 | Reusable device receive slots |
 
-A device slot is bounded by the maximum batched UP payload and is released after its D2H staging completes. It is distinct from the uncapped, request-lifetime host allocation.
+A device slot is bounded by the maximum batched UP payload and is released after its D2H staging completes. It is distinct from the bounded, request-lifetime host allocation described above.
 
 ## Single-path arrival flow
 

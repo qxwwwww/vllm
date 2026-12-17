@@ -132,6 +132,23 @@ class LwdHostDataPlane:
     snapshot_max_bytes: LwdCount = 1 << 30
     """Maximum payload plus auxiliary bytes retained by those snapshots."""
 
+    snapshot_rank_max_batches: LwdCount = 16
+    """Maximum queued plus sender-local NPU snapshots shared by all send
+    channels in this worker/rank process. Both the per-channel and rank budgets
+    must admit a batch; rejection affects only that batch."""
+
+    snapshot_rank_max_bytes: LwdCount = 1 << 30
+    """Maximum payload plus auxiliary bytes retained by all send-channel
+    snapshots in this worker/rank process."""
+
+    host_stage_max_bytes: LwdCount = 4 << 30
+    """Maximum full-prompt pinned host bytes retained by one cloud endpoint's
+    host stager (default 4 GiB)."""
+
+    host_stage_max_request_bytes: LwdCount = 1 << 30
+    """Maximum pinned host bytes allocated to one request, including its tail
+    segments (default 1 GiB)."""
+
     recv_timeout_s: LwdPositiveSeconds = 10.0
     """Bounded wait for a data frame after its receive was posted."""
 
@@ -141,8 +158,17 @@ class LwdHostDataPlane:
     control_query_timeout_s: LwdPositiveSeconds = 2.0
     """Bounded wait for seqno metadata before forcing a local discard."""
 
-    request_idle_timeout_s: LwdPositiveSeconds = 15.0
-    """Bounded request wait without valid C2E or UP prompt progress."""
+    request_idle_timeout_s: LwdPositiveSeconds | None = None
+    """Legacy fallback for all request phases; prefer the phase-specific limits."""
+
+    up_transfer_idle_timeout_s: LwdPositiveSeconds = 60.0
+    """Bounded wait between valid UP prompt transfer progress updates."""
+
+    first_down_timeout_s: LwdPositiveSeconds = 120.0
+    """Bounded wait from the latest Range to the first valid DOWN notification."""
+
+    down_stream_idle_timeout_s: LwdPositiveSeconds = 30.0
+    """Bounded wait between valid DOWN notifications after streaming starts."""
 
     request_execution_timeout_s: LwdPositiveSeconds = 600.0
     """Base cloud-side execution budget for each admitted request."""

@@ -88,6 +88,44 @@ _RECV_RETRY_MAX_S = 0.5
 _NO_SEQNO_TAG = 1 << 60
 
 
+class LwdSnapshotBudget:
+    """Thread-safe snapshot capacity shared by the send channels of one rank.
+
+    Channel-local admission remains in ``LwdBaseUcxChannelIo``; that code holds
+    the channel lock while reserving here, so a failed reservation changes
+    neither the shared nor the channel ledger. ``release`` is paired with the
+    channel decrement under the same lock ordering.
+    """
+
+    def __init__(self, max_batches: int, max_bytes: int) -> None:
+        self.max_batches = max_batches
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._batches = 0
+        self._bytes = 0
+
+    def reserve(self, size: int) -> bool:
+        """Reserve one batch, returning False without changing usage on overflow."""
+        with self._lock:
+            if (
+                self._batches >= self.max_batches
+                or self._bytes + size > self.max_bytes
+            ):
+                return False
+            self._batches += 1
+            self._bytes += size
+            return True
+
+    def release(self, size: int) -> None:
+        with self._lock:
+            self._batches = max(0, self._batches - 1)
+            self._bytes = max(0, self._bytes - size)
+
+    def usage(self) -> tuple[int, int]:
+        with self._lock:
+            return self._batches, self._bytes
+
+
 @dataclass(frozen=True)
 class LwdBaseUcxChannelIoConfig:
     """Static settings of one host data-plane IO object."""
@@ -107,6 +145,9 @@ class LwdBaseUcxChannelIoConfig:
     submit_wait_ready_s: float = 5.0
     snapshot_max_batches: int = 16
     snapshot_max_bytes: int = 1 << 30
+    snapshot_budget: LwdSnapshotBudget | None = None
+    """Rank-wide budget injected by host-channel assembly. Standalone IOs
+    retain the historical channel-local default when this is omitted."""
     recv_timeout_s: float = 10.0
     """Bounded receive pairing timeout; zero disables the software watchdog."""
     """Bounded submit-time wait for the link to leave a reconnect window
@@ -200,6 +241,9 @@ class LwdBaseUcxChannelIo:
         self._snapshot_bytes = 0
         self._snapshot_max_batches = config.snapshot_max_batches
         self._snapshot_max_bytes = config.snapshot_max_bytes
+        self._snapshot_budget = config.snapshot_budget or LwdSnapshotBudget(
+            config.snapshot_max_batches, config.snapshot_max_bytes
+        )
         self._send_tombstones: set[int] = set()
         self._send_active: dict[int, int] = {}
         self._recv_timeout_s = config.recv_timeout_s
@@ -287,7 +331,7 @@ class LwdBaseUcxChannelIo:
             )
 
     def reserve_snapshot(self, tensor: Any, aux_tensor: Any) -> tuple[int, int]:
-        """Precharge real NPU snapshot bytes before the producer clones them."""
+        """Precharge channel and rank budgets before the producer clones a batch."""
         size = self._frame_nbytes(tensor, aux_tensor)
         with self._budget_lock:
             if (
@@ -295,9 +339,16 @@ class LwdBaseUcxChannelIo:
                 or self._snapshot_bytes + size > self._snapshot_max_bytes
             ):
                 raise LwdSeqnoError(
-                    f"{self.tag}: snapshot budget exhausted "
+                    f"{self.tag}: channel snapshot budget exhausted "
                     f"({self._snapshot_batches}/{self._snapshot_max_batches} batches, "
                     f"{self._snapshot_bytes}/{self._snapshot_max_bytes} bytes)"
+                )
+            if not self._snapshot_budget.reserve(size):
+                batches, bytes_used = self._snapshot_budget.usage()
+                raise LwdSeqnoError(
+                    f"{self.tag}: rank snapshot budget exhausted "
+                    f"({batches}/{self._snapshot_budget.max_batches} batches, "
+                    f"{bytes_used}/{self._snapshot_budget.max_bytes} bytes)"
                 )
             self._snapshot_batches += 1
             self._snapshot_bytes += size
@@ -305,8 +356,11 @@ class LwdBaseUcxChannelIo:
 
     def release_snapshot(self, size: int) -> None:
         with self._budget_lock:
-            self._snapshot_batches = max(0, self._snapshot_batches - 1)
+            if self._snapshot_batches == 0:
+                return
+            self._snapshot_batches -= 1
             self._snapshot_bytes = max(0, self._snapshot_bytes - size)
+            self._snapshot_budget.release(size)
 
     def _discard_queued_snapshots(self) -> None:
         discarded: list[tuple] = []

@@ -3,9 +3,10 @@
 
 """Thread-safe, in-memory billing usage records awaiting an explicit ACK.
 
-Capacity and TTL limits are alert thresholds, never eviction policies.  This
-module deliberately has no persistence or retry publisher: process restart and
-strict billing durability require an external transactional outbox.
+Record and byte limits evict the oldest records with a billing alert; TTL is
+an alert threshold only.  This module deliberately has no persistence or retry
+publisher: process restart and strict billing durability require an external
+transactional outbox.
 """
 
 from __future__ import annotations
@@ -165,7 +166,8 @@ class LwdUsageRecordStore:
             )
             self._records[key] = record
             self._bytes += estimated_bytes
-            alerts = self._due_alerts_locked(now, only=key)
+            alerts = self._evict_over_capacity_locked(now)
+            alerts.extend(self._due_alerts_locked(now, only=key))
         for fields in alerts:
             log_billing_alert(fields)
 
@@ -196,36 +198,68 @@ class LwdUsageRecordStore:
             return True
 
     def alert_due(self, *, now: float | None = None) -> None:
-        """Log overdue/over-capacity records and retain every one of them."""
+        """Log overdue records and retain them until ACK or capacity eviction."""
         now = time.monotonic() if now is None else now
         with self._lock:
             alerts = self._due_alerts_locked(now)
         for fields in alerts:
             log_billing_alert(fields)
 
+    def _evict_over_capacity_locked(self, now: float) -> list[dict[str, Any]]:
+        """Enforce both hard limits, emitting one alert per evicted record."""
+        alerts: list[dict[str, Any]] = []
+        oldest_first = iter(
+            sorted(self._records.values(), key=lambda record: record.finished_at)
+        )
+        while (
+            len(self._records) > self.record_limit or self._bytes > self.byte_limit
+        ):
+            record = next(oldest_first)
+            reasons: list[str] = []
+            if len(self._records) > self.record_limit:
+                reasons.append("capacity_records")
+            if self._bytes > self.byte_limit:
+                reasons.append("capacity_bytes")
+            self._records.pop(record.key)
+            self._bytes -= record.estimated_bytes
+            fields = billing_alert_fields(
+                reason=",".join(reasons),
+                request_id=record.request_id,
+                prefix_nonce=record.prefix_nonce,
+                cloud_id=record.cloud_id,
+                dp_idx=record.dp_idx,
+                usage=record.usage,
+                record_state=record.record_state,
+            )
+            fields.update(
+                {
+                    "evicted": True,
+                    "age_s": round(max(0.0, now - record.finished_at), 3),
+                    "published": record.published,
+                    "retained_records": len(self._records),
+                    "retained_bytes": self._bytes,
+                    "record_limit": self.record_limit,
+                    "byte_limit": self.byte_limit,
+                    "ttl_s": self.ttl_s,
+                }
+            )
+            alerts.append(fields)
+        return alerts
+
     def _due_alerts_locked(
         self, now: float, *, only: tuple[str, int] | None = None
     ) -> list[dict[str, Any]]:
-        over_records = len(self._records) > self.record_limit
-        over_bytes = self._bytes > self.byte_limit
         alerts: list[dict[str, Any]] = []
         for key, record in self._records.items():
             if only is not None and key != only:
                 continue
             if record.alert_sent:
                 continue
-            reasons: list[str] = []
-            if over_records:
-                reasons.append("capacity_records")
-            if over_bytes:
-                reasons.append("capacity_bytes")
-            if now - record.finished_at >= self.ttl_s:
-                reasons.append("ttl_exceeded")
-            if not reasons:
+            if now - record.finished_at < self.ttl_s:
                 continue
             self._records[key] = replace(record, alert_sent=True)
             fields = billing_alert_fields(
-                reason=",".join(reasons),
+                reason="ttl_exceeded",
                 request_id=record.request_id,
                 prefix_nonce=record.prefix_nonce,
                 cloud_id=record.cloud_id,
