@@ -54,7 +54,7 @@ from vllm.config.lwd.topology import (
     LwdQosDataPlane,
 )
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _ucx_backend
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxListener
 from vllm.v1.lwd_comm.lwd_up_payload import hash_layer_count
@@ -309,7 +309,7 @@ def _resolve_up_block_mb() -> int:
     # Keep this record format stable: the log-analysis tooling parses it.
     for warning in plan.warnings:
         lwd_logger.warning("[LWD][ucx-block] %s", warning)
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD][ucx-block] model_type=%s max_num_batched_tokens=%d "
         "per_token=%d raw=%.1fMiB auto=%dMiB source=%s up_buffer_size=%d",
         plan.model_type or "<unknown>",
@@ -487,16 +487,6 @@ def lwd_init_host_channels() -> None:
     lwd_config = get_current_vllm_config().lwd_config
     if lwd_config is None:
         raise RuntimeError("[LWD] the host data plane requires lwd_config")
-    # Install the test-only receive-drop switch in the worker process too:
-    # its UCT/UCP ``_deliver`` runs here, not in the engine process.  The
-    # import is local so source-only tests that strip module imports still
-    # exercise the rest of this bootstrap without the fault-injection package.
-    try:
-        from vllm.v1.lwd_fault_injection import lwd_configure_recv_drop
-    except ImportError:
-        pass
-    else:
-        lwd_configure_recv_drop(lwd_config)
     role = lwd_config.role
     instance_id = lwd_config.instance_id
     # The LwdConfig view, not the per-instance topology view: in edge_share
@@ -546,7 +536,7 @@ def lwd_init_host_channels() -> None:
             f"up_buffer_size={up_block_mb}, down_buffer_size={down_block_mb}); lower "
             "the block sizes in the topology file"
         )
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] host memory plan links=%d pools=%d need=%dMiB limit=%dMiB",
         links,
         links,
@@ -608,12 +598,12 @@ def lwd_init_host_channels() -> None:
     for listener in _UCX_LISTENERS.values():
         listener.start()
     if role == "cloud" and _sidecar:
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] host sidecar deployment: listeners owned by the transport "
             "daemon (ports %s)",
             sorted(data_ports),
         )
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] host data-plane links created for role=%s instance=%s "
         "dp_rank=%d rank=%d endpoint_rank=%d (ios=%s)",
         role,
@@ -630,7 +620,7 @@ def lwd_init_host_channels() -> None:
         # deadlock a cloud-first deployment within the warmup timeout).
         lwd_warm_up_host_channels()
     else:
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] host cloud listener ready; waiting for %d edge link(s) "
             "asynchronously",
             len(_UCX_IOS),
@@ -718,7 +708,6 @@ def _build_connection_ios(
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
                     seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
-                    connection=conn.connection_id,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
@@ -936,7 +925,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
 
         timeout = max(5.0, _HS_TIMEOUT_S + 5.0)
     if not _UCX_IOS:
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] host data-plane: no local links (non-endpoint process)"
         )
         return
@@ -980,7 +969,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
                 for e, c, d, ch, op in not_ready
             ),
         )
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD][handshake] OK data_plane=host links=%d ready=%d %.1fms "
         "(edge-side wait_ready only, elastic partial start)",
         len(_UCX_IOS),

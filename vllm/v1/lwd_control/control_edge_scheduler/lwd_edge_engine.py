@@ -35,7 +35,7 @@ from vllm.distributed.lwd.lwd_data_plane import lwd_get_data_plane
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.distributed.lwd.lwd_types import LwdChannelType
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.engine import (
@@ -246,7 +246,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify] = {}
         gateway = self.lwd_config.topology.gateway
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] coordination mode=%s gateway_url=%s",
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
@@ -261,6 +261,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_probe_chains: dict[str, list[bytes]] = {}
         self._lwd_rejection_reasons: dict[str, tuple[int, str, str]] = {}
+        self._lwd_skipped_abort_notifies: dict[LwdConnectionId, int] = {}
         # Bytes one vision token costs in the edge encoder cache; admission
         # refuses a request whose media does not fit next to the live set.
         self._lwd_mm_token_bytes: int | None = vision_token_bytes(
@@ -348,7 +349,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # NOTHING (no io loop yet), so a request sent during it produces
         # zero engine logs by design — this line is how you tell that
         # state apart from a stuck engine thread.
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge] waiting for cloud handshakes: %d planned connections "
             "(timeout %.0fs)",
             len(self.lwd_config.connections),
@@ -403,7 +404,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_edge_discovery(self)
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge] engine assembled: %d cloud DP ranks, native batch-queue "
             "stepping depth=%d",
             len(self._lwd_clouds),
@@ -761,6 +762,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
 
     def _lwd_reset_connection(self, connection: LwdConnectionId, reason: str) -> None:
         lwd_logger.error("[LWD] reset %s: %s", connection, reason)
+        self._lwd_forget_skipped_aborts(connection)
         notify_cloud_restarted(connection.cloud_id, connection.dp_idx, reason)
         epoch = self._lwd_connection_epochs.get(connection, 0)
         self._lwd_connection_epochs[connection] = epoch + 1
@@ -991,6 +993,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._send_abort_outputs_to_client(request_ids, client_index)
 
     def _lwd_retire_connection(self, connection: LwdConnectionId, epoch: int) -> None:
+        self._lwd_forget_skipped_aborts(connection)
         request_ids = [
             request_id
             for request_id, request in tuple(self.scheduler.requests.items())
@@ -1110,6 +1113,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         scheduling limits arrive — its handshake keeps being retried by
         the periodic HELLO (elastic partial start). Idempotent: a
         re-arrival just refreshes the state."""
+        self._lwd_forget_skipped_aborts(connection)
         self._lwd_check_cloud_params(connection, params)
         self._lwd_clouds[connection] = peer
         self._lwd_heartbeat.note_adopted(connection)
@@ -1134,7 +1138,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 f"cloud={remote}; a mismatch makes the cloud hold prefills "
                 "behind decodes forever, so start both sides with the same values"
             )
-        lwd_file_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
+        lwd_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
 
     def _lwd_send_to_cloud(
         self,
@@ -1988,11 +1992,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 # own bookkeeping dies with the restart/reset; skipping
                 # keeps the abort (and the containment driving it) from
                 # stalling behind the send retries of a dead peer.
-                lwd_logger.error(
-                    "[edge] abort notify skipped req=%s: %s is silent",
-                    request_id,
-                    dp_idx,
-                )
+                self._lwd_note_skipped_abort(dp_idx, request_id)
                 continue
             request = self.scheduler.requests.get(request_id)
             self._lwd_send_to_cloud(
@@ -2004,6 +2004,32 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             rejection = self._lwd_rejection_reasons.pop(request_id, None)
             if rejection is not None:
                 self._lwd_send_rejection(request_id, *rejection)
+
+    def _lwd_forget_skipped_aborts(self, connection: LwdConnectionId) -> None:
+        """Drop the per-connection skip counter when a session ends."""
+        counts = getattr(self, "_lwd_skipped_abort_notifies", None)
+        if counts is not None:
+            counts.pop(connection, None)
+
+    def _lwd_note_skipped_abort(
+        self, dp_idx: LwdConnectionId, request_id: str
+    ) -> None:
+        """Count an abort notify a silent cloud cannot receive; its own
+        negotiation and execution watchdogs reclaim the request instead."""
+        counts = getattr(self, "_lwd_skipped_abort_notifies", None)
+        if counts is None:
+            counts = self._lwd_skipped_abort_notifies = {}
+        skipped = counts.get(dp_idx, 0) + 1
+        counts[dp_idx] = skipped
+        request = self.scheduler.requests.get(request_id)
+        nonce = getattr(request, "lwd_prefix_nonce", None) if request else None
+        lwd_logger.error(
+            "[edge] abort notify skipped req=%s nonce=%s: %s is silent (skipped=%d)",
+            request_id,
+            "unknown" if nonce is None else nonce,
+            dp_idx,
+            skipped,
+        )
 
     def _lwd_notify_request(self, dp_idx: LwdConnectionId, request: Request) -> bool:
         """Announce the request to one cloud DP rank, packing the sampling

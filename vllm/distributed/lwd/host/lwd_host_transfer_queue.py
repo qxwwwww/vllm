@@ -32,7 +32,6 @@ from typing import Any
 
 import torch
 
-from vllm.logger import logger
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
 from vllm.distributed.lwd.lwd_transfer_queue import (
     LwdBaseTransferQueue,

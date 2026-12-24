@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """[backend=ucp] host-to-host UCX transport library (UHC1 protocol family).
 
@@ -83,7 +83,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
 from vllm.v1.lwd_comm.data_comm.uct import (
@@ -106,7 +105,6 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _SendCb,
 )
 
-logger = init_logger(__name__)
 
 
 class LwdHostDoneEvent:

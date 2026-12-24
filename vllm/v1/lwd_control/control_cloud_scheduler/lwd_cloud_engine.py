@@ -36,7 +36,7 @@ from vllm.config.lwd.topology import (
 from vllm.distributed.lwd.lwd_data_plane import lwd_get_data_plane
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.distributed.lwd.lwd_types import LwdChannelType
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.engine import EngineCoreRequestType
@@ -113,6 +113,10 @@ from vllm.v1.request import Request
 
 # Debug-level cloud concurrency snapshot interval.
 _LWD_CLOUD_CONC_LOG_INTERVAL_S = 10.0
+_LWD_RECLAIM_ALERT_INTERVAL_S = 30.0
+_LWD_FORCED_REFILL_DEFER_S = 30.0
+_LWD_RECLAIM_ALERT_THRESHOLD = 8
+_LWD_RESERVATION_ORPHAN_GRACE_S = 30.0
 _LWD_UP_TRANSFER_IDLE_TIMEOUT_S = 60.0
 _LWD_DOWN_DISCARD_HISTORY_CAP = 256
 # Seconds between one cloud DP's liveness heartbeats to its edges. This
@@ -121,14 +125,6 @@ _LWD_DOWN_DISCARD_HISTORY_CAP = 256
 # sender's pace and the judge's threshold — so any change must consider
 # both files together.
 LWD_HELLO_INTERVAL_S = 1.0
-
-
-class _LwdHeartbeatTick:
-    """Input-queue sentinel of the heartbeat thread: the engine thread (the
-    control sender's owner) sends one liveness beat on receipt."""
-
-
-_LWD_HEARTBEAT_TICK = _LwdHeartbeatTick()
 
 
 @dataclass(frozen=True)
@@ -246,7 +242,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_done_mqs[connection] = MessageQueue.create_from_handle(
                 handles[0], 0
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][pre-recv] %d hint MQ(s) created, done MQs attached via RPC",
             len(self._lwd_hint_mqs),
         )
@@ -405,6 +401,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_negotiation_timeout_s = (
             coordination.prefix_negotiation_timeout_s if coordination is not None else 60.0
         )
+        self._lwd_last_reclaim_alert_s = 0.0
+        # A refill is the same shape as the prefix negotiation: the cloud asks
+        # and waits for the edge's next UP rows.
+        self.scheduler.lwd_refill_timeout_s = self._lwd_negotiation_timeout_s
         self._lwd_negotiation_waiters: dict[str, _LwdNegotiationWaiter] = {}
         self._lwd_down_metadata: dict[
             LwdConnectionId, dict[int, LwdC2eNotify]
@@ -445,7 +445,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_last_heartbeat_at = 0.0
         plane = self._lwd_start_control_plane(generation=self._lwd_boot_id)
         plane.set_liveness_tick(self._lwd_control_io_tick)
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][cloud] engine assembled: control plane on %s", plane.endpoint
         )
         # The liveness epoch / scramble generation `self._lwd_boot_id` was
@@ -455,14 +455,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def _lwd_decode(self, payload: bytes) -> tuple[LwdMessage, LwdExtra]:
         return lwd_decode_edge_to_cloud(payload)
 
-    def _lwd_reset_sidecar_peer(self, connection: LwdConnectionId) -> bool | None:
-        """Reset an idle sidecar connection after a fresh Edge registration."""
+    def _lwd_reset_host_peer(self, connection: LwdConnectionId) -> bool | None:
+        """Reset a host connection after a fresh Edge registration."""
         topology = self.lwd_config.topology
         host_plane = topology.deployment.data_plane_host
         if (
             not topology.is_host_comm
             or host_plane is None
-            or host_plane.deployment != "sidecar"
+            or (
+                host_plane.deployment != "sidecar"
+                and not topology.is_static_edge_share_plan
+            )
         ):
             return None
         try:
@@ -471,13 +474,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
         except Exception:
             lwd_logger.exception(
-                "[LWD][cloud] sidecar peer reset failed for %s", connection
+                "[LWD][cloud] host peer reset failed for %s", connection
             )
             return False
         reset_count = sum(result is True for result in results)
         if reset_count != 1:
             lwd_logger.error(
-                "[LWD][cloud] sidecar peer reset for %s expected one endpoint "
+                "[LWD][cloud] host peer reset for %s expected one endpoint "
                 "worker, got %d",
                 connection,
                 reset_count,
@@ -525,7 +528,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             for key in tuple(self._lwd_deferred_down_errors):
                 if key[0] == connection:
                     self._lwd_deferred_down_errors.pop(key, None)
-        reset_result = self._lwd_reset_sidecar_peer(connection) if is_restart else None
+        reset_result = self._lwd_reset_host_peer(connection) if is_restart else None
         epoch_synced = self._lwd_sync_connection_owner_epoch(connection)
         if reset_result is False or not epoch_synced:
             # Do not hang the next request behind a failed reset: admission
@@ -554,7 +557,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                     self._lwd_engine_index,
                 )
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD][cloud] edge %s registered; scheduling limits sent: %s",
             peer,
             self._lwd_cloud_params,
@@ -836,7 +839,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 register_hint_sender(
                     lambda hint, mq=hint_mq: mq.enqueue(hint), connection
                 )
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[LWD][pre-recv] hint senders registered for %d connection(s)",
                 len(self._lwd_hint_mqs),
             )
@@ -1240,6 +1243,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         prevents old DOWN metadata/discard/deferred-error entries from being
         applied to the next generation.
         """
+        self._lwd_cancel_connection_negotiations(connection)
         self._lwd_up_recovery.forget(connection)
         self._lwd_connection_epochs.pop(connection, None)
         self._lwd_down_metadata.pop(connection, None)
@@ -1270,6 +1274,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         for request_id in tuple(self.scheduler.lwd_recv_rows):
             if owns_request(request_id):
                 self.scheduler.lwd_recv_rows.pop(request_id, None)
+        reservations = getattr(self.scheduler, "lwd_prefix_reservations", None)
+        owned: set[str] = set()
+        refill_tables = (
+            "_lwd_refill_gate",
+            "_lwd_refill_pending",
+            "_lwd_refill_deadlines",
+        )
+        for table in refill_tables:
+            owned.update(getattr(self.scheduler, table, ()) or ())
+        for request_id in owned:
+            if owns_request(request_id):
+                self._lwd_clear_refill_state(request_id)
+                if reservations is not None:
+                    reservations.release(request_id)
 
     def _lwd_handle_edge_message(
         self, peer: LwdPeer, msg: LwdEdgeToCloudMessage, extra: LwdExtra
@@ -1680,6 +1698,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self, notify: LwdRequestNotify, extra: LwdExtra
     ) -> None:
         request_id = notify.request_id
+        self._lwd_reset_refill_state_for_generation(request_id, notify.prefix_nonce)
         self._lwd_ledger.negotiated_generations.pop(request_id, None)
         self._lwd_prompt_offsets[request_id] = notify.prefix_hit_tokens
         self._lwd_up_progress.pop(request_id, None)
@@ -1749,6 +1768,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_cancel_negotiation_waiter(request_id)
         self.scheduler._lwd_refill_gate.discard(request_id)
         self.scheduler._lwd_refill_pending.pop(request_id, None)
+        refill_deadlines = getattr(self.scheduler, "_lwd_refill_deadlines", None)
+        if refill_deadlines is not None:
+            refill_deadlines.pop(request_id, None)
         reservations = getattr(self.scheduler, "lwd_prefix_reservations", None)
         if reservations is not None:
             reservations.release(request_id)
@@ -1919,6 +1941,166 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_prompt_offsets.pop(request_id, None)
             self._lwd_abort_request_safely(source, request_id, nonce or 0)
         self._lwd_check_execution_deadlines(now)
+        self._lwd_check_refill_deadlines(now)
+        self._lwd_check_orphan_reservations(now)
+        self._lwd_alert_reclaim_pressure(now)
+
+    def _lwd_clear_refill_state(self, request_id: str) -> None:
+        """Drop every refill table entry of one request id."""
+        scheduler = self.scheduler
+        gate = getattr(scheduler, "_lwd_refill_gate", None)
+        if gate is not None:
+            gate.discard(request_id)
+        pending = getattr(scheduler, "_lwd_refill_pending", None)
+        if pending is not None:
+            pending.pop(request_id, None)
+        deadlines = getattr(scheduler, "_lwd_refill_deadlines", None)
+        if deadlines is not None:
+            deadlines.pop(request_id, None)
+
+    def _lwd_reset_refill_state_for_generation(
+        self, request_id: str, prefix_nonce: int
+    ) -> None:
+        """A new generation must not inherit the previous one's refill
+        gate, while a duplicate notify for the same generation must not
+        drop a gate the request is waiting on."""
+        if self._lwd_ledger.request_nonces.get(request_id) != prefix_nonce:
+            self._lwd_clear_refill_state(request_id)
+
+    def _lwd_check_refill_deadlines(self, now: float) -> None:
+        scheduler = self.scheduler
+        pending = getattr(scheduler, "_lwd_refill_pending", None) or {}
+        deadlines = getattr(scheduler, "_lwd_refill_deadlines", None) or {}
+        gate = getattr(scheduler, "_lwd_refill_gate", None) or set()
+        for request_id in tuple(gate):
+            if request_id not in pending:
+                # A gate without a pending entry can never be lifted or
+                # timed out; drop it instead of leaking it forever.
+                self._lwd_clear_refill_state(request_id)
+                lwd_logger.error(
+                    "[LWD][cloud] drop stuck refill gate req=%s: no pending entry",
+                    request_id,
+                )
+        for request_id in tuple(pending):
+            if request_id not in gate or request_id not in deadlines:
+                # Half a refill record can neither be lifted nor timed out.
+                self._lwd_clear_refill_state(request_id)
+                lwd_logger.error(
+                    "[LWD][cloud] drop orphan refill record req=%s",
+                    request_id,
+                )
+        if not pending or not deadlines:
+            return
+        ledger = self._lwd_ledger
+        for request_id, entry in tuple(pending.items()):
+            deadline = deadlines.get(request_id)
+            if deadline is None or deadline > now:
+                continue
+            nonce = entry.prefix_nonce
+            source = ledger.request_routes.get(request_id)
+            stale = (
+                request_id in ledger.retired_req_ids
+                or ledger.request_nonces.get(request_id) != nonce
+            )
+            if not stale and source is not None:
+                connection = self._lwd_connection_of(source)
+                request_epoch = ledger.request_epochs.get(request_id, 0)
+                if self._lwd_connection_epochs.get(connection, 0) != request_epoch:
+                    stale = True
+            if stale:
+                # The gate belongs to a generation that is gone; leaving it
+                # behind would lock a new request with the same id.
+                self._lwd_clear_refill_state(request_id)
+                lwd_logger.error(
+                    "[LWD][cloud] drop stale refill state req=%s nonce=%d",
+                    request_id,
+                    nonce,
+                )
+                continue
+            deadlines.pop(request_id, None)
+            lwd_logger.error(
+                "[LWD][cloud] refill deadline req=%s nonce=%d; "
+                "aborting only this request",
+                request_id,
+                nonce,
+            )
+            self._lwd_abort_request_safely(source, request_id, nonce)
+            still_gated = (gate is not None and request_id in gate) or (
+                request_id in pending
+            )
+            if still_gated:
+                # The abort path swallowed an error: keep the gate and retry
+                # on a slow cadence instead of un-gating a live request.
+                deadlines[request_id] = now + _LWD_RECLAIM_ALERT_INTERVAL_S
+                lwd_logger.error(
+                    "[LWD][cloud] retry refill deadline req=%s: abort left the gate",
+                    request_id,
+                )
+
+    def _lwd_reservation_is_unreferenced(self, request_id: str) -> bool:
+        """No scheduler request, negotiation waiter or execution deadline owns it."""
+        return (
+            request_id not in getattr(self.scheduler, "requests", {})
+            and request_id not in self._lwd_negotiation_waiters
+            and request_id not in self._lwd_request_deadlines
+        )
+
+    def _lwd_check_orphan_reservations(self, now: float) -> None:
+        reservations = getattr(self.scheduler, "lwd_prefix_reservations", None)
+        if reservations is None:
+            return
+        for request_id, entry in tuple(reservations.entries().items()):
+            if not self._lwd_reservation_is_unreferenced(request_id):
+                continue
+            age = now - entry.created_at
+            if age < _LWD_RESERVATION_ORPHAN_GRACE_S:
+                continue
+            lwd_logger.error(
+                "[LWD][prefix] orphan reservation req=%s hit=%d age=%.1fs; releasing",
+                request_id,
+                entry.hit_tokens,
+                age,
+            )
+            reservations.release(request_id)
+            self._lwd_ledger.prefix_hits.pop(request_id, None)
+
+    def _lwd_alert_reclaim_pressure(self, now: float) -> None:
+        """Rate-limited error when reclaimable state piles up on this engine."""
+        last = getattr(self, "_lwd_last_reclaim_alert_s", float("-inf"))
+        if now - last < _LWD_RECLAIM_ALERT_INTERVAL_S:
+            return
+        scheduler = self.scheduler
+        gate = getattr(scheduler, "_lwd_refill_gate", None) or ()
+        pending = getattr(scheduler, "_lwd_refill_pending", None) or {}
+        deadlines = getattr(scheduler, "_lwd_refill_deadlines", None) or {}
+        stuck = sum(
+            1
+            for request_id in gate
+            if request_id not in pending
+            or (
+                deadlines.get(request_id) is not None
+                and deadlines[request_id] <= now
+            )
+        )
+        reservations = getattr(scheduler, "lwd_prefix_reservations", None)
+        unreferenced = 0
+        if reservations is not None:
+            unreferenced = sum(
+                1
+                for request_id in reservations.entries()
+                if self._lwd_reservation_is_unreferenced(request_id)
+            )
+        if max(stuck, unreferenced) < _LWD_RECLAIM_ALERT_THRESHOLD:
+            return
+        self._lwd_last_reclaim_alert_s = now
+        lwd_logger.error(
+            "[LWD][prefix] reclaim pressure: stuck_gates=%d "
+            "unreferenced_reservations=%d negotiation_waiters=%d",
+            stuck,
+            unreferenced,
+            len(self._lwd_negotiation_waiters),
+        )
+
 
     def _lwd_check_execution_deadlines(self, now: float) -> None:
         ledger = self._lwd_ledger
@@ -1965,6 +2147,30 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_retire_finished_outputs(engine_core_outputs)
         return engine_core_outputs, model_executed
 
+    def _lwd_report_static_plan_peer_liveness(self) -> None:
+        """Tell the static plan session when one cloud DP loses an edge peer."""
+        if not self.lwd_config.topology.is_static_edge_share_plan:
+            return
+        event_queue = getattr(self, "cloud_control_event_queue", None)
+        if event_queue is None:
+            return
+        timeout_s = self.lwd_config.topology.control_plane.peer_liveness_timeout_s
+        try:
+            stale = self._lwd_control_plane.drop_stale_peers(timeout_s)
+        except Exception:
+            lwd_logger.exception("[LWD][cloud] failed to check stale edge peers")
+            return
+        for peer in stale:
+            if isinstance(peer.instance_id, int):
+                self._lwd_retire_connection_requests(self._lwd_connection_of(peer))
+                event_queue.put(
+                    {
+                        "type": "static_plan_peer_lost",
+                        "edge_id": peer.instance_id,
+                        "dp_idx": self._lwd_engine_index,
+                    }
+                )
+
     def _lwd_control_io_tick(self) -> None:
         """Control-plane IO thread: heartbeat never waits for an engine step."""
         now = time.monotonic()
@@ -1983,6 +2189,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_boot_id,
             len(self._lwd_edges),
         )
+        self._lwd_report_static_plan_peer_liveness()
 
     def step(self):
         """Same for the synchronous step path: drain the watermark at
@@ -2337,6 +2544,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_request_deadlines.pop(request_id, None)
             self._lwd_prompt_offsets.pop(request_id, None)
             self._lwd_up_progress.pop(request_id, None)
+            self._lwd_clear_refill_state(request_id)
+            reservations = getattr(self.scheduler, "lwd_prefix_reservations", None)
+            if reservations is not None:
+                reservations.release(request_id)
             try:
                 self._lwd_send_error_c2e(
                     ledger.request_routes[request_id],
@@ -2405,10 +2616,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_cloud_conc_last_log = now
         scheduler = self.scheduler
         block_pool = scheduler.kv_cache_manager.block_pool
+        reservations = getattr(scheduler, "lwd_prefix_reservations", None)
         lwd_logger.debug(
             "[LWD][dbg] cloud concurrency cloud_id=%d engine=%d running=%d "
             "waiting=%d skipped=%d total=%d step=%d | kv_cache usage=%.1f%% "
-            "free=%d total=%d",
+            "free=%d total=%d | prefix reservations=%d refill_gate=%d waiters=%d",
             self.lwd_config.instance_id,
             self._lwd_engine_index,
             len(scheduler.running),
@@ -2419,6 +2631,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             block_pool.get_usage() * 100.0,
             block_pool.get_num_free_blocks(),
             max(0, block_pool.num_gpu_blocks - 1),
+            len(reservations.entries()) if reservations is not None else 0,
+            len(getattr(scheduler, "_lwd_refill_gate", ())),
+            len(getattr(self, "_lwd_negotiation_waiters", ())),
         )
 
     def post_step(self, model_executed: bool) -> None:
