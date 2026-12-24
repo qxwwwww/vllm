@@ -44,7 +44,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     negotiate_lwd_protocol,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
-    GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
+    LWD_REQUEST_EXECUTION_TIMEOUT_S,
     HEADER_CLOUD_ID,
     HEADER_EDGE_ID,
     HEADER_ENGINE_INDEX,
@@ -263,7 +263,7 @@ class LwdCloudControlBridge:
         request_id: str,
         *,
         admission_timeout: float = _GATEWAY_USAGE_ADMISSION_TIMEOUT_S,
-        execution_timeout: float = GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
+        execution_timeout: float = LWD_REQUEST_EXECUTION_TIMEOUT_S,
         registration: _LwdUsageRegistration,
     ) -> LwdUsage | None:
         """Bound gateway admission and started execution independently."""
