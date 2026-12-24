@@ -295,7 +295,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_down_stream_idle_timeout_s = (
             host_plane.request_progress_idle_timeout_s
             if host_plane is not None
-            else max(_LWD_DOWN_STREAM_IDLE_TIMEOUT_S, 120.0)
+            else max(_LWD_DOWN_STREAM_IDLE_TIMEOUT_S, 60.0)
         )
         self._lwd_down_recovery = LwdSeqnoRecovery(
             "lwd_down",
@@ -749,11 +749,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         end: int,
         reason: str,
     ) -> None:
-        self.input_queue.put_nowait(
-            (
-                EngineCoreRequestType.WAKEUP,
-                (connection, "discard_seqnos", epoch, start, end, reason),
-            )
+        lwd_logger.warning(
+            "[LWD] DOWN metadata query failed conn=%s epoch=%d range=[%d,%d) "
+            "reason=%s; keeping the gap pending for heartbeat-based recovery",
+            connection,
+            epoch,
+            start,
+            end,
+            reason,
         )
 
     def _lwd_reset_connection(self, connection: LwdConnectionId, reason: str) -> None:

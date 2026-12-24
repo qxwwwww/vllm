@@ -610,6 +610,7 @@ class LwdUcxChannel:
         self._ack_bufs: list[bytearray] = []
         self._slot_last: dict[int, int] = {}
         self._slot_acked: dict[int, int] = {}
+        self._slot_wait_logged: set[tuple[int, int]] = set()
         self._db_pend: dict[int, bytearray] = {}
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
@@ -1523,7 +1524,7 @@ class LwdUcxChannel:
             )
             return
         if self._put_armed and size >= self._put_thresh:
-            self._put_send(link, tag, addr, size, op)
+            self._put_send(link, tag, addr, size, op, epoch)
             return
         req = link.send_nb(addr, size, tag, self._send_cb)
         # restype=c_void_p: an immediate completion returns None, treated as 0
@@ -1556,7 +1557,13 @@ class LwdUcxChannel:
     # ---------------- RMA put: one-sided write + doorbell/ACK --------- #
 
     def _put_send(
-        self, link: _ChanLink, tag: int, addr: int, size: int, op: LwdUcxOp
+        self,
+        link: _ChanLink,
+        tag: int,
+        addr: int,
+        size: int,
+        op: LwdUcxOp,
+        epoch: int | None,
     ) -> None:
         """Write a large message straight into a peer slot (tag % peer
         slot count) with a one-sided WRITE.
@@ -1568,14 +1575,33 @@ class LwdUcxChannel:
         and does not depend on the source buffer contents.
         """
         slot = tag % link.peer_n_slots
-        while (
+        if (
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
         ):
-            if self._broken or self._stopped or self._link is not link:
-                raise RuntimeError(f"ucx put slot {slot} wait aborted (link changed)")
-            if not link.progress():
-                time.sleep(0.0002)
+            wait_key = (slot, tag)
+            if wait_key not in self._slot_wait_logged:
+                self._slot_wait_logged.add(wait_key)
+                logger.warning(
+                    "[ucx-chan] %s put deferred tag=%d slot=%d last=%d acked=%d",
+                    self._name,
+                    tag,
+                    slot,
+                    self._slot_last[slot],
+                    self._slot_acked.get(slot, -1),
+                )
+            self._q.put(("send", tag, addr, size, epoch, op))
+            return
+        wait_key = (slot, tag)
+        if wait_key in self._slot_wait_logged:
+            self._slot_wait_logged.discard(wait_key)
+            logger.info(
+                "[ucx-chan] %s put resumed tag=%d slot=%d acked=%d",
+                self._name,
+                tag,
+                slot,
+                self._slot_acked.get(slot, -1),
+            )
         self._slot_last[slot] = tag
         req = link.put_nb(
             addr,
@@ -1663,6 +1689,7 @@ class LwdUcxChannel:
         link)."""
         self._slot_last.clear()
         self._slot_acked.clear()
+        self._slot_wait_logged.clear()
         self._db_pend.clear()
 
     # ---------------- Receive: masked pre-post + tag pairing ---------- #

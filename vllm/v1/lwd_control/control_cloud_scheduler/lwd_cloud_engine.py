@@ -403,7 +403,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # the engine thread, same as the native scheduler and KV manager.
         self._lwd_connection_epochs: dict[LwdConnectionId, int] = {}
         self._lwd_negotiation_timeout_s = (
-            coordination.prefix_negotiation_timeout_s if coordination is not None else 90.0
+            coordination.prefix_negotiation_timeout_s if coordination is not None else 60.0
         )
         self._lwd_negotiation_waiters: dict[str, _LwdNegotiationWaiter] = {}
         self._lwd_down_metadata: dict[
@@ -427,7 +427,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_up_transfer_idle_timeout_s = (
             host_plane.request_progress_idle_timeout_s
             if host_plane is not None
-            else max(_LWD_UP_TRANSFER_IDLE_TIMEOUT_S, 120.0)
+            else max(_LWD_UP_TRANSFER_IDLE_TIMEOUT_S, 60.0)
         )
         self._lwd_up_recovery = LwdSeqnoRecovery(
             "lwd_up",
