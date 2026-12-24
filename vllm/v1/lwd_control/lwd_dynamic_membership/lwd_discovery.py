@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import threading
 import time
 import urllib.request
@@ -16,8 +17,6 @@ from dataclasses import dataclass
 from ipaddress import ip_network
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.request import Request, urlopen
-
-from vllm.lwd_logger import lwd_logger
 
 from .lwd_protocol import (
     LwdCloudDescriptor,
@@ -39,30 +38,6 @@ if TYPE_CHECKING:
 LwdJsonGetter = Callable[[str, int, str, float], Mapping[str, Any]]
 LwdJsonPoster = Callable[[str, int, str, Mapping[str, Any], float], Mapping[str, Any]]
 
-
-def lwd_read_cloud_descriptor(
-    addr: str,
-    port: int,
-    timeout: float,
-    get_json: LwdJsonGetter,
-    *,
-    verify_discovery_endpoint: bool = False,
-) -> LwdCloudDescriptor:
-    raw = get_json(addr, port, "/v1/lwd/discovery", timeout)
-    if set(raw) != set(LwdCloudDescriptor.discovery_fields):
-        raise ValueError("[LWD] invalid cloud discovery response")
-    if verify_discovery_endpoint and (
-        raw["coord_addr"] != addr or raw["coord_port"] != port
-    ):
-        raise ValueError("[LWD] cloud discovery endpoint mismatch")
-    described = get_json(addr, port, "/v1/lwd/descriptor", timeout)
-    descriptor = LwdCloudDescriptor.from_dict(described)
-    for field in LwdCloudDescriptor.discovery_fields:
-        if raw[field] != getattr(descriptor, field):
-            raise ValueError("[LWD] discovery and descriptor responses conflict")
-    return descriptor
-
-
 class LwdCloudScanner:
     def __init__(self, discovery: LwdDiscovery, get_json: LwdJsonGetter) -> None:
         self._discovery = discovery
@@ -74,6 +49,8 @@ class LwdCloudScanner:
 
     def scan_once(self) -> tuple[LwdCloudDescriptor, ...]:
         targets = self._targets()
+        if not targets:
+            return ()
         with ThreadPoolExecutor(
             max_workers=min(self._discovery.connect_concurrency, len(targets)),
             thread_name_prefix="lwd-cloud-discovery",
@@ -109,16 +86,21 @@ class LwdCloudScanner:
 
     def _describe(self, target: tuple[str, int]) -> LwdCloudDescriptor | None:
         addr, port = target
+        timeout = self._discovery.connect_timeout
         try:
-            return lwd_read_cloud_descriptor(
-                addr,
-                port,
-                self._discovery.connect_timeout,
-                self._get_json,
-                verify_discovery_endpoint=True,
-            )
+            raw = self._get_json(addr, port, "/v1/lwd/discovery", timeout)
+            if set(raw) != set(LwdCloudDescriptor.discovery_fields):
+                raise ValueError("[LWD] invalid cloud discovery response")
+            if raw["coord_addr"] != addr or raw["coord_port"] != port:
+                raise ValueError("[LWD] cloud discovery endpoint mismatch")
+            described = self._get_json(addr, port, "/v1/lwd/descriptor", timeout)
         except (OSError, TimeoutError):
             return None
+        descriptor = LwdCloudDescriptor.from_dict(described)
+        for field in LwdCloudDescriptor.discovery_fields:
+            if raw[field] != getattr(descriptor, field):
+                raise ValueError("[LWD] discovery and descriptor responses conflict")
+        return descriptor
 
 
 class _SourceAddressHTTPHandler(urllib.request.HTTPHandler):
@@ -260,7 +242,7 @@ class LwdEdgeDiscovery:
             try:
                 self._preconnect(descriptor)
             except LwdCloudDrainingError as exc:
-                lwd_logger.info(
+                logging.getLogger(__name__).info(
                     "[LWD] cloud preconnect waiting cloud=%s "
                     "previous_session=%s requested_session=%s",
                     descriptor.cloud_name,
@@ -274,7 +256,7 @@ class LwdEdgeDiscovery:
                 self._next_preconnect_at[descriptor.cloud_name] = (
                     self._monotonic() + retry_in
                 )
-                lwd_logger.warning(
+                logging.getLogger(__name__).warning(
                     "[LWD] cloud preconnect failed cloud=%s elapsed=%.3fs "
                     "attempt=%d retry_in=%.1fs error=%r",
                     descriptor.cloud_name,
@@ -297,6 +279,7 @@ class LwdEdgeDiscovery:
         )
 
     def _reconcile_ready_views(self, ready_views: dict[str, LwdEdgeView]) -> None:
+        logger = logging.getLogger(__name__)
         items = [
             (cloud_name, view)
             for cloud_name, view in ready_views.items()
@@ -312,7 +295,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = self._driver.check_session(view)
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -333,7 +316,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = future.result()
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -348,7 +331,7 @@ class LwdEdgeDiscovery:
         if current != view or not self._cloud_ready(cloud_name):
             return
         if verdict is LwdSessionVerdict.GONE:
-            lwd_logger.warning(
+            logging.getLogger(__name__).warning(
                 "[LWD] cloud session invalid cloud=%s session=%s; scheduling release",
                 cloud_name,
                 view.session,
@@ -395,7 +378,7 @@ class LwdEdgeDiscovery:
                 task.future.result()
             except LwdRemoteReleaseError as exc:
                 self._complete_release(task.view)
-                lwd_logger.warning(
+                logging.getLogger(__name__).warning(
                     "[LWD] local release completed without remote DOWN cloud=%s "
                     "elapsed=%.3fs reason=%s error=%r",
                     cloud_name,
@@ -408,7 +391,7 @@ class LwdEdgeDiscovery:
                 self._release_failures[cloud_name] = attempts
                 retry_in = min(2 ** (attempts - 1), self._retry_max_s)
                 self._release_retry_after[cloud_name] = now + retry_in
-                lwd_logger.warning(
+                logging.getLogger(__name__).warning(
                     "[LWD] release failed cloud=%s elapsed=%.3fs "
                     "attempt=%d retry_in=%.1fs reason=%s error=%r",
                     cloud_name,
@@ -439,16 +422,6 @@ class LwdEdgeDiscovery:
         return view is not None and all(
             self._membership.ready(cloud_name, endpoint.dp_idx)
             for endpoint in view.descriptor.dp
-        )
-
-    def has_local_link_state(self, cloud_name: str) -> bool:
-        """Whether discovery still owns membership or retry/release state."""
-        return (
-            self._membership.view(cloud_name) is not None
-            or cloud_name in self._sessions
-            or cloud_name in self._releasing
-            or cloud_name in self._next_preconnect_at
-            or cloud_name in self._release_retry_after
         )
 
     def _preconnect(self, descriptor: LwdCloudDescriptor) -> None:
@@ -495,7 +468,7 @@ class LwdEdgeDiscovery:
         self._driver.on_ready(view)
         previous_session = self._retired_sessions.pop(descriptor.cloud_name, None)
         if previous_session is not None:
-            lwd_logger.info(
+            logging.getLogger(__name__).info(
                 "[LWD] reconnect cloud=%s -old_session=%s +new_session=%s",
                 descriptor.cloud_name,
                 previous_session,
@@ -522,30 +495,21 @@ class LwdEdgeDiscoveryService:
         self._scan_interval_s = scan_interval_s
         self._missing_retry_max_seconds = missing_retry_max_seconds
         self._stop = threading.Event()
-        self._lifecycle_lock = threading.Lock()
-        self._thread = self._new_thread()
-
-    def _new_thread(self) -> threading.Thread:
-        return threading.Thread(
+        self._thread = threading.Thread(
             target=self._run, name="lwd-edge-discovery", daemon=True
         )
 
     def start(self) -> None:
-        with self._lifecycle_lock:
-            if not self._thread.is_alive():
-                self._thread.start()
+        self._thread.start()
 
     def _run(self) -> None:
         interval = self._scan_interval_s
-        while True:
-            with self._lifecycle_lock:
-                if self._stop.is_set():
-                    return
+        while not self._stop.is_set():
             try:
                 self._discovery.run_once()
                 interval = self._scan_interval_s
             except Exception:  # noqa: BLE001
-                lwd_logger.exception("[LWD] cloud discovery failed")
+                logging.getLogger(__name__).exception("[LWD] cloud discovery failed")
                 interval = min(interval * 2, self._missing_retry_max_seconds)
             self._stop.wait(interval)
 
@@ -554,18 +518,6 @@ class LwdEdgeDiscoveryService:
         if self._thread.is_alive():
             self._thread.join(timeout=5.0)
         self._discovery.close()
-
-    def pause(self) -> None:
-        self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=5.0)
-
-    def resume(self) -> None:
-        with self._lifecycle_lock:
-            self._stop.clear()
-            if not self._thread.is_alive():
-                self._thread = self._new_thread()
-                self._thread.start()
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()

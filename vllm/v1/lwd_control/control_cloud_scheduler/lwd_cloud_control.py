@@ -354,9 +354,18 @@ class LwdCloudControlBridge:
                 event.get("ok"),
                 event.get("engine_index"),
             )
-            if not registered or loop is None:
-                lwd_logger.warning(
-                    "[LWD][ctrl] orphan %s event req=%s (no waiter/loop)",
+            if loop is None:
+                if not self._closed:
+                    lwd_logger.warning(
+                        "[LWD][ctrl] %s event req=%s dropped: "
+                        "control event loop is unavailable",
+                        kind,
+                        request_id,
+                    )
+                continue
+            if not registered:
+                lwd_logger.debug(
+                    "[LWD][ctrl] drop late %s event req=%s: waiter already released",
                     kind,
                     request_id,
                 )
