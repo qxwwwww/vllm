@@ -1482,6 +1482,9 @@ class LwdUcxChannel:
         elif task[0] == "retire_tombstone":
             _, tag, epoch = task
             self._send_retire(tag, epoch)
+        elif task[0] == "ack_recv_skipped":
+            _, tag = task
+            self._send_ack(tag)
         else:
             _, tag, epoch = task
             self._mark_recv_tombstone(tag, epoch)
@@ -1766,6 +1769,12 @@ class LwdUcxChannel:
         self._check_open()
         _check_tag(tag)
         self._q.put(("tombstone", tag, epoch))
+
+    def ack_recv_skipped(self, tag: int) -> None:
+        """Release the peer's send-slot lease for an abandoned receive tag."""
+        self._check_open()
+        _check_tag(tag)
+        self._q.put(("ack_recv_skipped", tag))
 
     def retire_recv_tombstone(self, tag: int, epoch: int) -> None:
         """Tell the peer that this send either completed or converged to failure."""

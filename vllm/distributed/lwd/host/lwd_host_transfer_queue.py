@@ -32,6 +32,7 @@ from typing import Any
 
 import torch
 
+from vllm.logger import logger
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
 from vllm.distributed.lwd.lwd_transfer_queue import (
     LwdBaseTransferQueue,
@@ -106,6 +107,14 @@ class LwdHostTransferQueue(LwdBaseTransferQueue):
                 io.add_skipped(seqno)
             else:
                 io.discard_send(seqno)
+        logger.info(
+            "[LWD] UCX skip submitted: %s %s connection=%s seqno=%d io_ready=%s",
+            self.channel_type.value,
+            self.op,
+            self.connection,
+            seqno,
+            io is not None,
+        )
 
     def reset_peer_baseline(self) -> None:
         super().reset_peer_baseline()
